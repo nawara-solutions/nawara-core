@@ -1193,7 +1193,8 @@ describeWithEnv('Core V2 D-R1D: durable refund dispatch responses — real Postg
       } finally {
         await admin.query(`REVOKE UPDATE, DELETE, TRUNCATE ON outbox FROM ${recRole}`);
       }
-      expect((await one(`SELECT "publishedAt", "availableAt" < 'infinity' AS due FROM outbox WHERE id = $1`, [pending]))).toEqual({ publishedAt: null, due: true });
+      // still there, never re-scheduled (the test app's own outbox relay may legitimately publish it meanwhile)
+      expect((await one(`SELECT "availableAt" < 'infinity' AS due FROM outbox WHERE id = $1`, [pending]))).toEqual({ due: true });
       await admin.query(`DELETE FROM outbox WHERE id = $1`, [pending]);
     });
 
@@ -1295,7 +1296,7 @@ describeWithEnv('Core V2 D-R1D: durable refund dispatch responses — real Postg
       expect([(await row(x.attemptId)).status, (await applicationsOf(x.attemptId)).length]).toEqual(['dispatching', 0]);
       // the decision itself: the first answer transitions, the second has no effect
       await recoveryWindow(1, () => recovery.recoverOnce());
-      expect((await applicationsOf(x.attemptId)).map((p) => p.effect).sort()).toEqual(['no_effect', 'transitioned']);
+      expect((await applicationsOf(x.attemptId)).map((p) => p.effect as string).sort((l, r) => l.localeCompare(r))).toEqual(['no_effect', 'transitioned']);
       expect((await row(x.attemptId)).providerRefundId).toBe(o1.providerRefundId);
     });
 
