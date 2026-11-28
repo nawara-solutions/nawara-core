@@ -443,6 +443,20 @@ describeWithEnv('Core V2 R3-F2: PAY-08 finality visibility and refusal detail â€
       expect([r.status, r.body.code, r.body.refusalDetail]).toEqual([409, 'refund_in_progress', 'prior_may_still_pay']);
       expect(((await pay08(u.paymentId)).refusals as Row[]).find((x) => x.refundAttemptId === r.attemptId)).toMatchObject({ code: 'refund_in_progress', refusalDetail: 'prior_may_still_pay' });
       expect(await one(`SELECT code, "refusalDetail" FROM refund_attempt_refusal WHERE id = $1`, [r.attemptId])).toEqual({ code: 'refund_in_progress', refusalDetail: 'prior_may_still_pay' });
+      // replay: the same refused attempt id asked again answers its stored refusal, detail included
+      const again = auth.issue({ operation: 'refund', audience: 'payment-service', companyId: COMPANY, refundCaseId: u.caseId, paymentId: u.paymentId, amount: 9000, currency: 'TND',
+        reason: 'customer_request', legalOverride: false }, OWNER);
+      const replay = await post(t, `/payment/payments/${u.paymentId}/refunds`, billing.token, { refundAttemptId: r.attemptId, refundCaseId: u.caseId, amount: 9000, currency: 'TND',
+        reason: 'customer_request', legalOverride: false, receiptSecret: again.secret });
+      expect([replay.status, replay.body.code, replay.body.refusalDetail]).toEqual([409, 'refund_in_progress', 'prior_may_still_pay']);
+    });
+
+    it('D1b the capture-specific path: an in-flight ordinary refund refuses a refund of the settling capture with prior_in_flight', async () => {
+      const s = await submitted();
+      const capture = await one(`SELECT id FROM provider_transaction_fact WHERE "paymentId" = $1 AND kind = 'capture' ORDER BY "observedAt" LIMIT 1`, [s.paymentId]);
+      const r = await requestRefund(s.paymentId, randomUUID(), { captureFactId: capture.id });
+      expect([r.res.status, r.res.body.code, r.res.body.refusalDetail]).toEqual([409, 'refund_in_progress', 'prior_in_flight']);
+      expect(await one(`SELECT "refusalDetail" FROM refund_attempt_refusal WHERE id = $1`, [r.attemptId])).toEqual({ refusalDetail: 'prior_in_flight' });
     });
 
     it('D2 an in-flight prior: prior_in_flight; another refusal code carries no detail (body and PAY-08 null)', async () => {
