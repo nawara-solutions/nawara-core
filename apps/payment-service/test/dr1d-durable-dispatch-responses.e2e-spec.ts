@@ -1382,6 +1382,26 @@ describeWithEnv('Core V2 D-R1D: durable refund dispatch responses — real Postg
           await admin.query(`REVOKE ${recRole} FROM ${member}`);
           expect(await refusedWith(c.query('COMMIT'))).toMatchObject({ code: '42501', constraint: 'refund_recovery_transition_evidence' });
           await c.query('ROLLBACK').catch(() => undefined);
+          // a D-R1A escalation with no preserved contradiction behind it, the same way
+          const y = await authorized();
+          await plan(y.paymentId, 'rejected', 'declined');
+          const sp = t.app.get(SimulationPaymentProvider);
+          const orig = sp.refund.bind(sp);
+          const race = vi.spyOn(sp, 'refund').mockImplementation(async (d) => { const r = await orig(d); if (d.refundAttemptId === y.attemptId) await outcome(y.attemptId, { outcome: 'succeeded' }); return r; });
+          try {
+            await injected('refund_dispatch_application', () => drain(y.attemptId));
+          } finally {
+            race.mockRestore();
+          }
+          const [fy] = await factsOf(y.attemptId);
+          await admin.query(`GRANT INSERT ON refund_safety_escalation TO ${member}`);
+          await admin.query(`GRANT ${recRole} TO ${member}`);
+          await c.query('BEGIN');
+          await c.query(`INSERT INTO refund_safety_escalation (kind, "refundAttemptId", "factId", "paymentId", "companyId", "captureFactId", "attemptStatus", "observedFailureCode")
+            SELECT 'failure_after_refund_evidence', a.id, $2, a."paymentId", a."companyId", a."captureFactId", a.status, 'declined' FROM refund_attempt a WHERE a.id = $1`, [y.attemptId, fy.id]);
+          await admin.query(`REVOKE ${recRole} FROM ${member}`);
+          expect(await refusedWith(c.query('COMMIT'))).toMatchObject({ code: '42501', constraint: 'refund_recovery_escalation' });
+          await c.query('ROLLBACK').catch(() => undefined);
         } finally {
           await c.query('ROLLBACK').catch(() => undefined);
           c.release();
