@@ -1214,7 +1214,7 @@ describeWithEnv('Core V2 D-R1D: durable refund dispatch responses — real Postg
         await q.query(`UPDATE refund_attempt SET status = 'failed', "failureCode" = 'declined', "completedAt" = now() WHERE id = $1`, [x.attemptId]);
         await q.query('RELEASE SAVEPOINT s');
       })).toMatchObject({ code: '42501', constraint: 'refund_recovery_subtransaction' });
-      // 2. an unregistered login switched INTO the recovery role writes nothing (it could RESET ROLE before the commit checks)
+      // 2. an unregistered login switched INTO the recovery role (it could RESET ROLE before the commit checks)
       const caller = `dr1d_sw_${randomBytes(3).toString('hex')}`;
       const callerPw = randomBytes(12).toString('hex');
       await admin.query(`CREATE ROLE ${caller} LOGIN PASSWORD '${callerPw}' NOINHERIT`);
@@ -1222,19 +1222,21 @@ describeWithEnv('Core V2 D-R1D: durable refund dispatch responses — real Postg
       try {
         await admin.query(`GRANT CONNECT ON DATABASE ${dbName} TO ${caller}`);
         await admin.query(`GRANT USAGE ON SCHEMA public TO ${caller}`);
-        await admin.query(`GRANT SELECT ON refund_recovery_role TO ${caller}`);
+        await admin.query(`GRANT SELECT ON ALL TABLES IN SCHEMA public TO ${caller}`); // read rights of its own, so the commit checks run (not a privilege error)
         await admin.query(`GRANT ${recRole} TO ${caller}`);
         const c = await sw.connect();
         try {
+          // the login is a member of the registered role, so it IS a recovery session (Codex review of af43237): RESET ROLE before COMMIT escapes nothing
           await c.query('BEGIN');
           await c.query(`SET ROLE ${recRole}`);
-          const r = await refusedWith(c.query(`UPDATE refund_attempt SET status = 'submitted', "providerRefundId" = 'invented-reference', "submittedAt" = now() WHERE id = $1`, [x.attemptId]));
-          expect(r).toMatchObject({ code: '42501', constraint: 'refund_recovery_switched_role' });
-          await c.query('ROLLBACK');
+          await c.query(`UPDATE refund_attempt SET status = 'submitted', "providerRefundId" = 'invented-reference', "submittedAt" = now() WHERE id = $1`, [x.attemptId]);
+          await c.query('RESET ROLE');
+          expect(await refusedWith(c.query('COMMIT'))).toMatchObject({ code: '42501', constraint: 'refund_recovery_transition_evidence' });
+          await c.query('ROLLBACK').catch(() => undefined);
           await c.query('BEGIN');
           await c.query(`SET ROLE ${recRole}`);
           expect(await refusedWith(c.query(`INSERT INTO outbox (id, name, payload, "eventVersion") VALUES ($1, 'audit.refund_attempt.failed', '{}'::jsonb, 2)`, [randomUUID()])))
-            .toMatchObject({ code: '42501', constraint: 'refund_recovery_switched_role' });
+            .toMatchObject({ code: '42501', constraint: 'refund_recovery_outbox' });
           await c.query('ROLLBACK');
         } finally {
           await c.query('ROLLBACK').catch(() => undefined);
@@ -1310,6 +1312,37 @@ describeWithEnv('Core V2 D-R1D: durable refund dispatch responses — real Postg
       await recoveryWindow(1, () => recovery.recoverOnce());
       expect((await applicationsOf(x.attemptId)).map((p) => p.effect as string).sort((l, r) => l.localeCompare(r))).toEqual(['no_effect', 'transitioned']);
       expect((await row(x.attemptId)).providerRefundId).toBe(o1.providerRefundId);
+    });
+
+    it('Y20 (Codex review of af43237) a different login that INHERITS the recovery role is recognised as recovery, with every check', async () => {
+      const x = await storedUnapplied('rejected');
+      const delegate = `dr1d_dl_${randomBytes(3).toString('hex')}`;
+      const dpw = randomBytes(12).toString('hex');
+      await admin.query(`CREATE ROLE ${delegate} LOGIN INHERIT PASSWORD '${dpw}'`);
+      const dl = new pg.Pool({ connectionString: urlAs(delegate, dpw), max: 1 });
+      try {
+        await admin.query(`GRANT CONNECT ON DATABASE ${dbName} TO ${delegate}`);
+        await admin.query(`GRANT USAGE ON SCHEMA public TO ${delegate}`);
+        await admin.query(`GRANT ${recRole} TO ${delegate}`);
+        expect((await dl.query('SELECT current_user::text AS u, refund_is_recovery_session() AS rec')).rows[0]).toEqual({ u: delegate, rec: true });
+        expect(await refusedWith(dl.query(`INSERT INTO outbox (id, name, payload) VALUES ($1, 'payment.succeeded', '{}'::jsonb)`, [randomUUID()])))
+          .toMatchObject({ code: '42501', constraint: 'refund_recovery_outbox' });
+        expect(await refusedWith(dl.query(`UPDATE refund_attempt SET status = 'unknown' WHERE id = $1`, [x.attemptId])))
+          .toMatchObject({ code: '42501', constraint: 'refund_recovery_transition_evidence' });
+        const c = await finalityCert();
+        expect(await refusedWith(dl.query(`INSERT INTO refund_attempt_failure_finality ("refundAttemptId", "paymentId", "captureFactId", provider, "idempotencyKey", observation, "observationSource",
+            "failureCode", "certificateId", "certificateVersion", "certificateFingerprint", "recordedAt")
+          SELECT a.id, a."paymentId", a."captureFactId", a.provider, a.id::text, 'provider_failed', 'status_check', 'declined', $2, $3, $4, now() FROM refund_attempt a WHERE a.id = $1`,
+          [x.attemptId, c.id, c.version, c.fingerprint]))).toMatchObject({ code: '42501' });
+      } finally {
+        await dl.end();
+        await admin.query(`DROP OWNED BY ${delegate}`);
+        await admin.query(`DROP ROLE ${delegate}`);
+      }
+      expect([(await row(x.attemptId)).status, (await finalityOf(x.attemptId)).length]).toEqual(['dispatching', 0]);
+      // a superuser session (trusted, as recorded) and the runtime role are not recovery sessions
+      expect((await admin.query('SELECT refund_is_recovery_session() AS rec')).rows[0].rec).toBe(false);
+      expect((await rt('SELECT refund_is_recovery_session() AS rec')).rows[0].rec).toBe(false);
     });
 
     it('Y15-Y16 legitimate recovery is unchanged: ambiguous and transport-error answers, and its audit intents are emitted exactly', async () => {

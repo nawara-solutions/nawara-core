@@ -18,6 +18,7 @@
 --   * F4: a recovery session never updates a payment and never writes "workAfter" (the column grant is withdrawn from every registered role).
 --   * "This transaction" is proven by row ownership (xmin = this transaction's id), never by a time comparison (Codex round 3). Rows written in a
 --     subtransaction carry another id and fail closed; the recovery process uses none.
+--   * Codex review of af43237: recovery is recognised by membership of a registered role (an inheriting login included), not only by name.
 --   * Codex review of b954a3e: every row a recovery session writes must belong to the top-level transaction (no subtransaction duplicates); a
 --     session that switched INTO a recovery role writes nothing; a `transitioned` application names a real status change of the same transaction,
 --     recorded by trigger in the append-only `refund_attempt_status_change` (both roles).
@@ -28,9 +29,18 @@
 -- Codex review of b954a3e (P2): a login that is NOT a registered recovery role but switches INTO one (SET ROLE, a later membership) could write as
 -- recovery and RESET ROLE before commit, so the commit checks would no longer see a recovery session. Recovery writes are therefore refused at
 -- write time unless the LOGIN itself is the registered role (session_user cannot change inside a session without superuser rights).
+-- Codex review of af43237 (P2): a DIFFERENT login that merely inherits a registered role (no SET ROLE) held its rights without being recognised.
+-- Recovery is therefore recognised by MEMBERSHIP of a registered role (the role itself, or any role that is a member of it, directly or not), for the
+-- current and the session role; superusers are excluded (pg_has_role reports them members of every role; they are trusted, as recorded).
+CREATE FUNCTION refund_holds_recovery_identity(p_role name) RETURNS boolean LANGUAGE sql STABLE SET search_path = pg_catalog, public, pg_temp AS $$
+  SELECT NOT COALESCE((SELECT rolsuper FROM pg_roles WHERE rolname = p_role), false)
+     AND EXISTS (SELECT 1 FROM refund_recovery_role r JOIN pg_roles g ON g.oid = r.role WHERE pg_has_role(p_role, g.oid, 'MEMBER'))
+$$;
+CREATE OR REPLACE FUNCTION refund_is_recovery_session() RETURNS boolean LANGUAGE sql STABLE SET search_path = pg_catalog, public, pg_temp AS $$
+  SELECT refund_holds_recovery_identity(current_user) OR refund_holds_recovery_identity(session_user)
+$$;
 CREATE FUNCTION refund_recovery_switched_into() RETURNS boolean LANGUAGE sql STABLE SET search_path = pg_catalog, public, pg_temp AS $$
-  SELECT EXISTS (SELECT 1 FROM refund_recovery_role r WHERE r.role = (SELECT oid FROM pg_roles WHERE rolname = current_user))
-     AND NOT EXISTS (SELECT 1 FROM refund_recovery_role r WHERE r.role = (SELECT oid FROM pg_roles WHERE rolname = session_user))
+  SELECT refund_holds_recovery_identity(current_user) AND NOT refund_holds_recovery_identity(session_user)
 $$;
 CREATE FUNCTION refund_recovery_refuse_switched() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
 BEGIN
