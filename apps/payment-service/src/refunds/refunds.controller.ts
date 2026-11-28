@@ -61,7 +61,7 @@ export class RefundsController {
   @ApiResponse({ status: 401 })
   @ApiResponse({ status: 403, description: 'operation_not_permitted: the caller does not hold payment.refund.create' })
   @ApiResponse({ status: 404, description: 'not_found: an unknown payment, or not this caller\'s (one answer)' })
-  @ApiResponse({ status: 409, description: 'payment_not_refundable | refund_capture_unverified | refund_dispute_open | refund_in_progress | refund_already_recorded (each permanent for this refundAttemptId) | refund_attempt_conflict | refund_authorization_invalid | refund_authorization_expired (terminal for this attempt)' })
+  @ApiResponse({ status: 409, description: 'payment_not_refundable | refund_capture_unverified | refund_dispute_open | refund_in_progress (Core V2 R3-F2: with refusalDetail prior_may_still_pay or prior_in_flight when known) | refund_already_recorded (each permanent for this refundAttemptId) | refund_attempt_conflict | refund_authorization_invalid | refund_authorization_expired (terminal for this attempt)' })
   @ApiResponse({ status: 422, description: 'refund_amount_not_full (permanent for this refundAttemptId) | idempotency_key_reused' })
   @ApiResponse({ status: 503, description: 'refund_authorization_unresolved: the attempt exists, its authorization is not yet confirmed (retry with the same key and receipt) | refund_dispute_unavailable: nothing was written' })
   async create(
@@ -85,7 +85,7 @@ export class RefundsController {
   @UseGuards(ServiceOrUserGuard, ServiceOperationGuard)
   @RequireServiceOperation('payment.read')
   @ApiBearerAuth()
-  @ApiOperation({ summary: 'PAY-08: the refund attempts of a payment and their authoritative state, the refund authorizations with their verified allocations and completion; for its producer, also the refused refund attempt ids, the refund facts not allocated (pending or blocked) and, per refund attempt, its own observations that contradict a refund fact which is not this payment\'s (observationConflicts: the attempt, its own conflict ids, their count and first time; never the fact, its figures, reference or owner) and, per failed refund attempt, one state of the refund evidence left after its failure (failedAttemptEvidence: unmatched_fact, notification_pending, none or unknown; never a fact, notification, figure, reference or owner).' })
+  @ApiOperation({ summary: 'PAY-08: the refund attempts of a payment and their authoritative state, the refund authorizations with their verified allocations and completion; for its producer, also the refused refund attempt ids, the refund facts not allocated (pending or blocked) and, per refund attempt, its own observations that contradict a refund fact which is not this payment\'s (observationConflicts: the attempt, its own conflict ids, their count and first time; never the fact, its figures, reference or owner) and, per failed refund attempt, one state of the refund evidence left after its failure (failedAttemptEvidence: unmatched_fact, notification_pending, none or unknown; never a fact, notification, figure, reference or owner). Core V2 R3-F2 (additive): each failedAttemptEvidence entry also states, at read time, finality (certified_final or not_final, fail closed) and finalityBasis (certified, no_finality_record, finality_record_inconsistent, certificate_not_in_force, registry_not_final, evidence_unresolved, database_not_final, attempt_not_failed): information only, never an authorization; and each refusal carries refusalDetail (prior_may_still_pay, prior_in_flight, or null).' })
   @ApiResponse({ status: 200 })
   @ApiResponse({ status: 401 })
   @ApiResponse({ status: 403, description: 'operation_not_permitted' })
@@ -108,12 +108,16 @@ export class RefundsController {
       })),
       ...(unallocated ? { unallocatedFacts: unallocated.map((f) => ({ factId: f.factId, refundAttemptId: f.refundAttemptId, amount: Number(f.amount), currency: f.currency,
         observedAt: iso(f.observedAt), state: f.blockedReason ? 'blocked' : 'pending', blockedReason: f.blockedReason })) } : {}),
-      ...(refusals ? { refusals: refusals.map((r) => ({ refundAttemptId: r.id, refundCaseId: r.refundCaseId, code: r.code, refusedAt: iso(r.refusedAt) })) } : {}),
+      // Core V2 R3-F2 (0042): `refusalDetail` (nullable, additive): which earlier attempt shape refused it; NULL for every other code and every older refusal
+      ...(refusals ? { refusals: refusals.map((r) => ({ refundAttemptId: r.id, refundCaseId: r.refundCaseId, code: r.code, refusedAt: iso(r.refusedAt),
+        refusalDetail: r.refusalDetail ?? null })) } : {}),
       // Core V2 DO-74 (observer side): the producer's only; this payment's own rows alone (see listForPayment)
       ...(observationConflicts ? { observationConflicts: observationConflicts.map((o) => ({ refundAttemptId: o.refundAttemptId, conflictIds: o.conflictIds,
         observations: o.observations, firstObservedAt: iso(o.firstObservedAt) })) } : {}),
       // Core V2 R3 (PAY-08 I): the producer's only; per failed attempt of this payment, its id and one state (see listForPayment)
-      ...(failedAttemptEvidence ? { failedAttemptEvidence: failedAttemptEvidence.map((e) => ({ refundAttemptId: e.refundAttemptId, state: e.state })) } : {}),
+      // Core V2 R3-F2 (additive): its point-in-time finality statement and bounded basis (information only: no decision reads it; see finalityOf)
+      ...(failedAttemptEvidence ? { failedAttemptEvidence: failedAttemptEvidence.map((e) => ({ refundAttemptId: e.refundAttemptId, state: e.state,
+        finality: e.finality, finalityBasis: e.finalityBasis })) } : {}),
     };
   }
 }

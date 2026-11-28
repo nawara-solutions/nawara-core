@@ -1,3 +1,4 @@
+import { PaymentExceptionFilter } from './payment-exception.filter.js';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
@@ -5,7 +6,6 @@ import { JsonLogger, configureApp } from '@nawara/service-kit';
 import { AppModule } from './app.module.js';
 import { basicAuth } from './docs/basic-auth.js';
 import { loadPaymentConfig } from './config/payment-config.js';
-import { WEBHOOK_PATH_PREFIX } from './webhooks/webhooks.controller.js';
 
 async function bootstrap() {
   const config = loadPaymentConfig(); // throws ConfigError (fail closed), without echoing values
@@ -14,7 +14,7 @@ async function bootstrap() {
   // rawBody: true captures the exact request bytes into req.rawBody (needed for webhook signature verification,
   // section 7 of the SDD) alongside the normal parsed body; bodyParser: false lets the kit install its own bounded one.
   const app = await NestFactory.create<NestExpressApplication>(AppModule, { bodyParser: false, rawBody: true, bufferLogs: true });
-  configureApp(app, config, logger, { errorLocalizationExcludedPaths: [WEBHOOK_PATH_PREFIX] }); // ADR-0054 D12
+  configureApp(app, config, logger, { exceptionFilter: new PaymentExceptionFilter(logger) }); // ADR-0054 D12 (webhook path excluded) + R3-F2 refusalDetail
 
   // V2 A3M.3 (S21-5, OD-A3M-4): Payment is an outbox-backed producer, so its readiness does not depend on the broker: while the
   // database accepts the outbox write, a payment and its event are durable and the relay publishes once the broker is back. Broker

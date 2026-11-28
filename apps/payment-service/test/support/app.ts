@@ -1,3 +1,4 @@
+import { PaymentExceptionFilter } from '../../src/payment-exception.filter.js';
 import { Controller, Global, Module, Post, Req, type RawBodyRequest } from '@nestjs/common';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { Test } from '@nestjs/testing';
@@ -20,7 +21,6 @@ import type { UnmatchedFactAuthority } from '../../src/reconciliation/unmatched-
 import type { DisputeEvidenceFiles } from '../../src/disputes/dispute-evidence-files.js';
 import type { OwnerCompanyAuthority } from '../../src/disputes/owner-company.authority.js';
 import { SimulationModule } from '../../src/simulation/simulation.module.js';
-import { WEBHOOK_PATH_PREFIX } from '../../src/webhooks/webhooks.controller.js';
 import { WebhooksModule } from '../../src/webhooks/webhooks.module.js';
 
 /** The Platform every Organization resolves to under the default test reference (a test double, never production code). */
@@ -123,7 +123,7 @@ export async function createTestApp(opts: {
   }).compile();
 
   const app = moduleRef.createNestApplication<NestExpressApplication>({ bodyParser: false, rawBody: true, logger: false });
-  configureApp(app, config, logger, { errorLocalizationExcludedPaths: [WEBHOOK_PATH_PREFIX] }); // as main.ts (ADR-0054 D12)
+  configureApp(app, config, logger, { exceptionFilter: new PaymentExceptionFilter(logger) }); // as main.ts (ADR-0054 D12; R3-F2 refusalDetail)
   await app.listen(0, '127.0.0.1');
   return { app, config, registry: app.get(ReadinessRegistry), logs };
 }

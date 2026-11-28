@@ -1648,6 +1648,16 @@ ONLY; EVIDENCE ONLY; pending the Owner's merge review).** Payment migration `003
 - Recovery applies a stored answer without calling the provider and never records finality; a `dispatch_response` finality names its own applied
   rejection. Details: `core-v2-d-r1-refund-finality.md` §4b. DO-76, OD-RLSC-1 and R3-F2 stay OPEN.
 
+**R3-F2 Payment PAY-08 finality visibility and refusal detail (dated note, 2026-11-28; the Owner's GO, design Revision 3; DEVELOPMENT AND
+SIMULATION ONLY; CONTRACT ONLY; pending the Owner's merge review).** Payment migration `0042`.
+- **Additive fields:**
+  - PAY-08 `failedAttemptEvidence[]` entries gain `finality` (`certified_final` | `not_final`) and `finalityBasis` (bounded, see
+    `core-v2-d-r1-refund-finality.md` §4c), computed at read time and failing closed.
+  - PAY-08 `refusals[]` and the PAY-07 409 `refund_in_progress` body gain a nullable `refusalDetail` (`prior_may_still_pay` | `prior_in_flight`).
+- **Unchanged:** no code, status, route, event or rule; no Billing decision reads the fields; chargeback-effect eligibility unchanged.
+- **Compatibility:** older Billing ignores the fields (pinned by a Billing client test).
+- **Status:** R3-F2 stays OPEN (policy A/B/C).
+
 **D-R1E Payment recovery authority (dated note, 2026-11-28; the Owner's urgent post-merge direction; DEVELOPMENT AND SIMULATION ONLY; AUTHORITY
 ONLY; pending the Owner's merge review).** Payment migration `0040`. No route, event, audit action, error code or financial rule changes.
 - Recovery of stored dispatch answers runs only as the separate `payment_refund_recovery` database role in a separate process (`npm run

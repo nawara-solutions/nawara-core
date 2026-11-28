@@ -856,7 +856,8 @@ describeWithEnv('payment reconciliation (Core V2 S6h-P) — real PostgreSQL', ['
       const r = await refundOf();
       const live = await refundOf({ fail: false });
       const body = await pay08(r.payment.id);
-      expect(body.failedAttemptEvidence).toEqual([{ refundAttemptId: r.attemptId, state: 'none' }]);
+      // Core V2 R3-F2 (additive): plus the finality statement (this suite opts into the simulation's MODELLED finality, so a clean failure is certified)
+      expect(body.failedAttemptEvidence).toEqual([{ refundAttemptId: r.attemptId, state: 'none', finality: 'certified_final', finalityBasis: 'certified' }]);
       expect((await pay08(live.payment.id)).failedAttemptEvidence).toEqual([]); // a submitted attempt is not listed
       // the payer reads PAY-08 too (200), never the producer's field
       const payer = await request(server()).get(`/payment/payments/${r.payment.id}/refunds`).set('authorization', 'Bearer buyer-jwt');
@@ -871,7 +872,7 @@ describeWithEnv('payment reconciliation (Core V2 S6h-P) — real PostgreSQL', ['
       const { fact } = await unmatched({ type: 'refund.succeeded', amount: 9000, txn: r.ref });
       expect(fact.paymentId).toBeNull();
       const body = await pay08(r.payment.id);
-      expect(body.failedAttemptEvidence).toEqual([{ refundAttemptId: r.attemptId, state: 'unmatched_fact' }]);
+      expect(body.failedAttemptEvidence).toEqual([{ refundAttemptId: r.attemptId, state: 'unmatched_fact', finality: 'not_final', finalityBasis: 'evidence_unresolved' }]); // R3-F2: never final
       for (const leak of [fact.id, r.ref]) expect(JSON.stringify(body.failedAttemptEvidence), leak).not.toContain(leak);
       expect(body.unallocatedFacts).toEqual([]); // the fact is still not this payment's: nothing is associated or allocated
       expect(await count(`SELECT count(*) AS n FROM provider_fact_association WHERE "factId" = $1`, [fact.id])).toBe(0);
