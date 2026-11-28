@@ -373,6 +373,29 @@ describeWithEnv('Core V2 R3-F2: PAY-08 finality visibility and refusal detail â€
       expect(await certified(() => entryOf(c.paymentId, c.attemptId))).toMatchObject({ finality: 'not_final', finalityBasis: 'evidence_unresolved' });
     });
 
+    it('F5b a late fact under a certified dispatch rejection (no provider reference): not_final (evidence_unresolved), not only the database catch-all', async () => {
+      const x = await authorized();
+      await plan(x.paymentId, 'rejected', 'declined');
+      await certified(() => drain(x.attemptId));
+      expect(await row(x.attemptId)).toMatchObject({ status: 'failed', providerRefundId: null });
+      expect(await finalityOf(x.attemptId)).toHaveLength(1);
+      expect(await certified(() => entryOf(x.paymentId, x.attemptId))).toMatchObject({ finality: 'certified_final' });
+      // LABELLED FIXTURE (triggers off): a late refund fact bound to the attempt, under a reference the attempt never held (its R3 state stays `none`)
+      await fixture(`INSERT INTO provider_transaction_fact (provider, "providerTxnId", kind, "paymentId", "attemptId", amount, currency, "liveMode", source, "refundAttemptId")
+        SELECT provider, $3, 'refund', "paymentId", "attemptId", amount, currency, false, 'status_check', $1 FROM provider_transaction_fact WHERE "paymentId" = $2 AND kind = 'capture' LIMIT 1`,
+        [x.attemptId, x.paymentId, `late-${x.attemptId}`]);
+      expect(await certified(() => entryOf(x.paymentId, x.attemptId))).toMatchObject({ state: 'none', finality: 'not_final', finalityBasis: 'evidence_unresolved' });
+    });
+
+    it('F5c an attempt that is no longer failed is never certified (attempt_not_failed), whatever its other evidence', async () => {
+      const s = await submitted();
+      const { DbService: Db } = await import('@nawara/service-kit');
+      const db = t.app.get(Db);
+      const finality = t.app.get(RefundFinalityService);
+      expect(await db.tx((q) => finality.finalityOf(q, s.attemptId))).toMatchObject({ finality: 'not_final', finalityBasis: 'attempt_not_failed' });
+      expect(await db.tx((q) => finality.finalityOf(q, randomUUID()))).toMatchObject({ finality: 'not_final', finalityBasis: 'attempt_not_failed' });
+    });
+
     it('F6 a recovery-applied failure records no finality: not_final (no_finality_record), even while the provider is certified', async () => {
       const x = await storedUnapplied('rejected', (fn) => certified(fn));
       await certified(() => recoveryWindow(1, () => recovery.recoverOnce()));

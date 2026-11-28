@@ -885,6 +885,9 @@ describeWithEnv('payment reconciliation (Core V2 S6h-P) — real PostgreSQL', ['
       expect(await indexOf(n1.eventId)).toMatchObject({ evidenceIndex: 'reference', providerTransactionId: r.ref });
       expect(await count(`SELECT count(*) AS n FROM provider_transaction_fact WHERE "providerTxnId" = $1`, [r.ref])).toBe(0);
       expect(await stateOf(r.payment.id, r.attemptId)).toBe('notification_pending');
+      // Core V2 R3-F2: a signed notification under the certified failure's reference, not yet a fact: never certified_final
+      expect(((await pay08(r.payment.id)).failedAttemptEvidence as Record<string, unknown>[]).find((e) => e.refundAttemptId === r.attemptId))
+        .toMatchObject({ state: 'notification_pending', finality: 'not_final', finalityBasis: 'evidence_unresolved' });
       await ageWebhook(n1.eventId, UNMATCHED_FACT_GRACE_MS / 1000 + 1);
       await signed(n1).expect(200); // the retrier's redelivery: now the unmatched fact
       expect(await stateOf(r.payment.id, r.attemptId)).toBe('unmatched_fact');
