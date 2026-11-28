@@ -1274,6 +1274,31 @@ describeWithEnv('Core V2 D-R1D: durable refund dispatch responses — real Postg
         .toEqual([{ fromStatus: 'authorized', toStatus: 'dispatching' }, { fromStatus: 'dispatching', toStatus: 'submitted' }]); // the real history, by trigger
     });
 
+    it('Y19 (Codex review of 14b2cbb) one transition backs one transitioned application, for the recovery and the runtime role', async () => {
+      const x = await storedUnapplied('accepted');
+      const [o1] = await observationsOf(x.attemptId);
+      // a second stored answer of the same attempt (a same-key resend's), by the runtime role
+      const s2 = randomUUID();
+      await rt(`INSERT INTO refund_dispatch_send (id, "refundAttemptId", "paymentId", provider, "idempotencyKey", "sendNumber", purpose, "createdAt")
+        VALUES ($1, $2::uuid, $3, 'simulation', $2::text, 0, 'same_key_resend', now())`, [s2, x.attemptId, x.paymentId]);
+      const { rows: [o2] } = await rt(`INSERT INTO refund_dispatch_observation ("sendId", "refundAttemptId", classification, "providerRefundId", "providerCode", "responseDigest", "observedAt")
+        VALUES ($1, $2, 'accepted', 'reference_two', NULL, repeat('0', 64), now()) RETURNING *`, [s2, x.attemptId]);
+      const twice = (by: 'recovery' | 'dispatch') => async (q: pg.PoolClient) => {
+        await q.query(`UPDATE refund_attempt SET status = 'submitted', "providerRefundId" = COALESCE("providerRefundId", $2), "submittedAt" = now() WHERE id = $1`, [x.attemptId, o1.providerRefundId]);
+        for (const o of [o1, o2]) {
+          await q.query(`INSERT INTO refund_dispatch_application ("observationId", "refundAttemptId", effect, "attemptStatusBefore", "attemptStatusAfter", "appliedBy", "appliedAt")
+            VALUES ($1, $2, 'transitioned', 'dispatching', 'submitted', '${by}', now())`, [o.id, x.attemptId]);
+        }
+      };
+      expect(await recTx(twice('recovery'))).toMatchObject({ code: '23514', constraint: 'refund_dispatch_application_effect' });
+      expect(await refusedWith(rtTx(twice('dispatch')))).toMatchObject({ code: '23514', constraint: 'refund_dispatch_application_effect' });
+      expect([(await row(x.attemptId)).status, (await applicationsOf(x.attemptId)).length]).toEqual(['dispatching', 0]);
+      // the decision itself: the first answer transitions, the second has no effect
+      await recoveryWindow(1, () => recovery.recoverOnce());
+      expect((await applicationsOf(x.attemptId)).map((p) => p.effect).sort()).toEqual(['no_effect', 'transitioned']);
+      expect((await row(x.attemptId)).providerRefundId).toBe(o1.providerRefundId);
+    });
+
     it('Y15-Y16 legitimate recovery is unchanged: ambiguous and transport-error answers, and its audit intents are emitted exactly', async () => {
       const amb = await storedUnapplied('ambiguous');
       const tr = await authorized();

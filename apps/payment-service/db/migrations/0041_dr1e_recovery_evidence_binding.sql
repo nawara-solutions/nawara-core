@@ -121,6 +121,9 @@ BEGIN
      -- Codex round 3 / review of b954a3e: a `transitioned` application names a REAL status change of THIS transaction, from and to its statuses
      OR (NEW.effect = 'transitioned' AND NOT EXISTS (SELECT 1 FROM refund_attempt_status_change m WHERE m."refundAttemptId" = a.id
            AND m.xmin = pg_current_xact_id()::xid AND m."fromStatus" = NEW."attemptStatusBefore" AND m."toStatus" = NEW."attemptStatusAfter"))
+     -- Codex review of 14b2cbb (P2): one status change backs ONE `transitioned` application (a second answer from the new status has no effect)
+     OR (NEW.effect = 'transitioned' AND EXISTS (SELECT 1 FROM refund_dispatch_application q WHERE q."refundAttemptId" = a.id
+           AND q.effect = 'transitioned' AND q.xmin = pg_current_xact_id()::xid))
      OR (expected = 'preserved_contradiction' AND NOT EXISTS (SELECT 1 FROM refund_safety_escalation e
            WHERE e."refundAttemptId" = a.id AND e.kind = 'failure_after_refund_evidence')) THEN
     RAISE EXCEPTION 'refund_dispatch_application: observation % of attempt % has effect %, not %', NEW."observationId", a.id, expected, NEW.effect
