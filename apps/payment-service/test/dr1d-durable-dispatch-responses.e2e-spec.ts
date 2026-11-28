@@ -1345,6 +1345,60 @@ describeWithEnv('Core V2 D-R1D: durable refund dispatch responses — real Postg
       expect((await rt('SELECT refund_is_recovery_session() AS rec')).rows[0].rec).toBe(false);
     });
 
+    it('Y21 (Codex review of b469c75) revoking the recovery membership before COMMIT does not skip the commit checks', async () => {
+      const failed = await authorized();
+      await plan(failed.paymentId, 'rejected', 'declined');
+      await drain(failed.attemptId); // a failed, receipt-bearing attempt (by the dispatch)
+      const x = await storedUnapplied('rejected');
+      const member = `dr1d_rv_${randomBytes(3).toString('hex')}`;
+      const mpw = randomBytes(12).toString('hex');
+      await admin.query(`CREATE ROLE ${member} LOGIN INHERIT PASSWORD '${mpw}'`);
+      const mp = new pg.Pool({ connectionString: urlAs(member, mpw), max: 1 });
+      try {
+        await admin.query(`GRANT CONNECT ON DATABASE ${dbName} TO ${member}`);
+        await admin.query(`GRANT USAGE ON SCHEMA public TO ${member}`);
+        await admin.query(`GRANT ${recRole} TO ${member}`);
+        await admin.query(`GRANT SELECT ON ALL TABLES IN SCHEMA public TO ${member}`); // later grants that survive the revocation
+        await admin.query(`GRANT INSERT ON outbox, refund_recovery_write TO ${member}`);
+        await admin.query(`GRANT UPDATE (status, "failureCode", "completedAt", "providerRefundId", "submittedAt") ON refund_attempt TO ${member}`);
+        await admin.query(`GRANT UPDATE ("updatedAt") ON payment TO ${member}`);
+        const c = await mp.connect();
+        try {
+          // an exact intent with no decision; the membership is revoked while the transaction is open
+          await c.query('BEGIN');
+          await c.query(`INSERT INTO outbox (id, name, payload, "eventVersion") VALUES ($1, 'audit.refund_attempt.failed', $2::jsonb, 2)`,
+            [randomUUID(), JSON.stringify(await (async () => {
+              const a = await one(`SELECT a.id, a."paymentId", a."refundCaseId", a."companyId", p."organizationId" FROM refund_attempt a JOIN payment p ON p.id = a."paymentId" WHERE a.id = $1`, [failed.attemptId]);
+              return { actor: { id: 'payment_refund_worker', type: 'system' }, action: 'refund_attempt.failed', changes: { payment_id: a.paymentId, refund_case_id: a.refundCaseId },
+                outcome: 'succeeded', resource: { id: a.id, type: 'refund_attempt' }, companyId: a.companyId, organizationId: a.organizationId };
+            })())]);
+          await admin.query(`REVOKE ${recRole} FROM ${member}`);
+          expect(await refusedWith(c.query('COMMIT'))).toMatchObject({ code: '42501', constraint: 'refund_recovery_outbox_evidence' });
+          await c.query('ROLLBACK').catch(() => undefined);
+          // a transition with no stored answer behind it, the same way
+          await admin.query(`GRANT ${recRole} TO ${member}`);
+          await c.query('BEGIN');
+          await c.query(`UPDATE refund_attempt SET status = 'unknown' WHERE id = $1`, [x.attemptId]);
+          await admin.query(`REVOKE ${recRole} FROM ${member}`);
+          expect(await refusedWith(c.query('COMMIT'))).toMatchObject({ code: '42501', constraint: 'refund_recovery_transition_evidence' });
+          await c.query('ROLLBACK').catch(() => undefined);
+        } finally {
+          await c.query('ROLLBACK').catch(() => undefined);
+          c.release();
+        }
+      } finally {
+        await mp.end();
+        await admin.query(`DROP OWNED BY ${member}`);
+        await admin.query(`DROP ROLE ${member}`);
+      }
+      expect([(await row(x.attemptId)).status, await failedAudits(failed.attemptId)]).toEqual(['dispatching', 1]);
+      // the write notes themselves: never written directly, by either role
+      for (const q of [rt, (sql: string, params?: unknown[]) => rec.query(sql, params)]) {
+        expect(await refusedWith(q(`INSERT INTO refund_recovery_write (relation, "rowKey", "txid", "writtenBy", "writtenAt") VALUES ('outbox', 'x', '0', 'x', now())`)))
+          .toMatchObject({ code: '42501' });
+      }
+    });
+
     it('Y15-Y16 legitimate recovery is unchanged: ambiguous and transport-error answers, and its audit intents are emitted exactly', async () => {
       const amb = await storedUnapplied('ambiguous');
       const tr = await authorized();

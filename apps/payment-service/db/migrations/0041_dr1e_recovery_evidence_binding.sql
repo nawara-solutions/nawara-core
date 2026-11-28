@@ -18,6 +18,8 @@
 --   * F4: a recovery session never updates a payment and never writes "workAfter" (the column grant is withdrawn from every registered role).
 --   * "This transaction" is proven by row ownership (xmin = this transaction's id), never by a time comparison (Codex round 3). Rows written in a
 --     subtransaction carry another id and fail closed; the recovery process uses none.
+--   * Codex review of b469c75: recovery writes are noted at write time (`refund_recovery_write`), so the commit checks no longer depend on the
+--     membership still held at commit.
 --   * Codex review of af43237: recovery is recognised by membership of a registered role (an inheriting login included), not only by name.
 --   * Codex review of b954a3e: every row a recovery session writes must belong to the top-level transaction (no subtransaction duplicates); a
 --     session that switched INTO a recovery role writes nothing; a `transitioned` application names a real status change of the same transaction,
@@ -163,6 +165,48 @@ END $$;
 -- transaction: its row version's xmin is this transaction's id (Codex round 3: a time comparison orders, it does not prove ownership). Rows written
 -- in a subtransaction carry another id, so they fail closed.
 
+-- Codex review of b469c75 (P2): the commit checks re-read recovery membership when they fire, so revoking it before COMMIT made them skip. Each
+-- recovery write is therefore NOTED at write time (by trigger only: a direct insert runs this table's guard at trigger depth 1, the noting trigger's
+-- at depth 2), with this transaction's top-level id; the commit checks run whenever such a note exists, whatever the membership at commit.
+CREATE TABLE refund_recovery_write (
+  relation     text NOT NULL,
+  "rowKey"     text NOT NULL,
+  "txid"       xid8 NOT NULL,
+  "writtenBy"  text NOT NULL,
+  "writtenAt"  timestamptz NOT NULL
+);
+CREATE INDEX refund_recovery_write_row ON refund_recovery_write (relation, "rowKey", "txid");
+CREATE FUNCTION refund_recovery_write_guard() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+  IF pg_trigger_depth() < 2 THEN
+    RAISE EXCEPTION 'refund_recovery_write: noted only by the recovery guards' USING ERRCODE = '42501', CONSTRAINT = 'refund_recovery_write_origin';
+  END IF;
+  NEW."txid" := pg_current_xact_id();       -- the TOP-LEVEL transaction, also inside a subtransaction
+  NEW."writtenBy" := session_user;
+  NEW."writtenAt" := clock_timestamp();
+  RETURN NEW;
+END $$;
+CREATE TRIGGER refund_recovery_write_05_guard BEFORE INSERT ON refund_recovery_write FOR EACH ROW EXECUTE FUNCTION refund_recovery_write_guard();
+CREATE TRIGGER refund_recovery_write_10_append_only BEFORE UPDATE OR DELETE ON refund_recovery_write FOR EACH ROW EXECUTE FUNCTION refund_append_only();
+CREATE TRIGGER refund_recovery_write_11_no_truncate BEFORE TRUNCATE ON refund_recovery_write FOR EACH STATEMENT EXECUTE FUNCTION refund_append_only();
+DO $$
+DECLARE x record;
+BEGIN
+  REVOKE ALL ON refund_recovery_write FROM PUBLIC;
+  FOR x IN SELECT a.grantee::regrole::text AS role, a.privilege_type AS priv FROM pg_class c, aclexplode(c.relacl) a
+            WHERE c.oid = 'refund_recovery_write'::regclass AND a.grantee <> c.relowner AND a.grantee <> 0 AND a.privilege_type NOT IN ('SELECT', 'INSERT')
+  LOOP
+    EXECUTE format('REVOKE %s ON refund_recovery_write FROM %s', x.priv, x.role);
+  END LOOP;
+END $$;
+CREATE FUNCTION refund_recovery_note(p_relation text, p_key text) RETURNS void LANGUAGE sql SET search_path = pg_catalog, public, pg_temp AS $$
+  INSERT INTO refund_recovery_write (relation, "rowKey", "txid", "writtenBy", "writtenAt") VALUES (p_relation, p_key, '0', '', now())
+$$;
+-- whether this row was written by a recovery session in THIS (top-level) transaction
+CREATE FUNCTION refund_recovery_wrote(p_relation text, p_key text) RETURNS boolean LANGUAGE sql STABLE SET search_path = pg_catalog, public, pg_temp AS $$
+  SELECT EXISTS (SELECT 1 FROM refund_recovery_write w WHERE w.relation = p_relation AND w."rowKey" = p_key AND w."txid" = pg_current_xact_id())
+$$;
+
 CREATE FUNCTION refund_recovery_applied_here(p_attempt uuid, p_effect text, p_before text, p_after text) RETURNS boolean
 LANGUAGE sql STABLE SET search_path = pg_catalog, public, pg_temp AS $$
   SELECT EXISTS (SELECT 1 FROM refund_dispatch_application p
@@ -177,6 +221,7 @@ $$;
 CREATE FUNCTION refund_recovery_attempt_update_guard() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
 BEGIN
   IF NOT refund_is_recovery_session() THEN RETURN NEW; END IF;
+  PERFORM refund_recovery_note('refund_attempt', NEW.id::text);
   IF NEW.status IS NOT DISTINCT FROM OLD.status
      OR NEW."workAfter" IS DISTINCT FROM OLD."workAfter"
      OR (NEW.status = 'failed' AND NEW."completedAt" IS DISTINCT FROM now())
@@ -192,7 +237,7 @@ END $$;
 -- F2, at commit: that transition is the recovery application of a stored answer of THIS attempt, its provider and key, with the answer's own values
 CREATE FUNCTION refund_recovery_attempt_commit_check() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
 BEGIN
-  IF NOT refund_is_recovery_session() THEN RETURN NULL; END IF;
+  IF NOT (refund_is_recovery_session() OR refund_recovery_wrote('refund_attempt', NEW.id::text)) THEN RETURN NULL; END IF;
   -- review of b954a3e (P2): a recovery write in a subtransaction is refused (its row carries another id than this transaction's)
   IF (SELECT u.xmin FROM refund_attempt u WHERE u.id = NEW.id) IS DISTINCT FROM pg_current_xact_id()::xid THEN
     RAISE EXCEPTION 'refund recovery: attempt % was changed in a subtransaction', NEW.id USING ERRCODE = '42501', CONSTRAINT = 'refund_recovery_subtransaction';
@@ -227,17 +272,20 @@ END $$;
 -- F1: a recovery session writes only the D-R1A escalation of a preserved contradiction, and only in that application's transaction
 CREATE FUNCTION refund_recovery_escalation_guard() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
 BEGIN
-  IF refund_is_recovery_session() AND NEW.kind IS DISTINCT FROM 'failure_after_refund_evidence' THEN
+  IF NOT refund_is_recovery_session() THEN RETURN NEW; END IF;
+  IF NEW.kind IS DISTINCT FROM 'failure_after_refund_evidence' THEN
     RAISE EXCEPTION 'refund recovery: escalation kind % is not recovery''s', NEW.kind USING ERRCODE = '42501', CONSTRAINT = 'refund_recovery_escalation';
   END IF;
+  PERFORM refund_recovery_note('refund_safety_escalation', NEW.id::text);
   RETURN NEW;
 END $$;
 CREATE FUNCTION refund_recovery_escalation_commit_check() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
 BEGIN
-  IF refund_is_recovery_session() AND (SELECT w.xmin FROM refund_safety_escalation w WHERE w.id = NEW.id) IS DISTINCT FROM pg_current_xact_id()::xid THEN
+  IF NOT (refund_is_recovery_session() OR refund_recovery_wrote('refund_safety_escalation', NEW.id::text)) THEN RETURN NULL; END IF;
+  IF (SELECT w.xmin FROM refund_safety_escalation w WHERE w.id = NEW.id) IS DISTINCT FROM pg_current_xact_id()::xid THEN
     RAISE EXCEPTION 'refund recovery: escalation % was written in a subtransaction', NEW.id USING ERRCODE = '42501', CONSTRAINT = 'refund_recovery_subtransaction';
   END IF;
-  IF refund_is_recovery_session() AND NOT EXISTS (SELECT 1 FROM refund_dispatch_application p
+  IF NOT EXISTS (SELECT 1 FROM refund_dispatch_application p
        JOIN refund_dispatch_observation o ON o.id = p."observationId" AND o."refundAttemptId" = p."refundAttemptId"
       WHERE p."refundAttemptId" = NEW."refundAttemptId" AND p."appliedBy" = 'recovery' AND p.effect = 'preserved_contradiction'
         AND p.xmin = pg_current_xact_id()::xid AND o."providerCode" IS NOT DISTINCT FROM NEW."observedFailureCode") THEN
@@ -245,7 +293,7 @@ BEGIN
       USING ERRCODE = '42501', CONSTRAINT = 'refund_recovery_escalation';
   END IF;
   -- Codex round 3: and its audit intent, written by this transaction
-  IF refund_is_recovery_session() AND NOT EXISTS (SELECT 1 FROM outbox x WHERE x.name = 'audit.refund_safety.escalated'
+  IF NOT EXISTS (SELECT 1 FROM outbox x WHERE x.name = 'audit.refund_safety.escalated'
        AND x.payload->'changes'->>'escalation_id' = NEW.id::text AND x.xmin = pg_current_xact_id()::xid) THEN
     RAISE EXCEPTION 'refund recovery: escalation % without its audit intent', NEW.id USING ERRCODE = '42501', CONSTRAINT = 'refund_recovery_escalation_audit';
   END IF;
@@ -260,6 +308,7 @@ CREATE FUNCTION refund_recovery_outbox_guard() RETURNS trigger LANGUAGE plpgsql 
 DECLARE a refund_attempt%ROWTYPE; e refund_safety_escalation%ROWTYPE; org uuid; expected jsonb;
 BEGIN
   IF NOT refund_is_recovery_session() THEN RETURN NEW; END IF;
+  PERFORM refund_recovery_note('outbox', NEW.id::text);
   IF NEW.name NOT IN ('audit.refund_attempt.failed', 'audit.refund_safety.escalated')
      OR NEW."publishedAt" IS NOT NULL OR NEW.attempts <> 0 OR NEW."lastError" IS NOT NULL
      OR NEW."occurredAt" IS DISTINCT FROM now() OR NEW."availableAt" IS DISTINCT FROM now()
@@ -295,7 +344,7 @@ END $$;
 CREATE FUNCTION refund_recovery_outbox_commit_check() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
 DECLARE attempt uuid;
 BEGIN
-  IF NOT refund_is_recovery_session() THEN RETURN NULL; END IF;
+  IF NOT (refund_is_recovery_session() OR refund_recovery_wrote('outbox', NEW.id::text)) THEN RETURN NULL; END IF;
   IF (SELECT x.xmin FROM outbox x WHERE x.id = NEW.id) IS DISTINCT FROM pg_current_xact_id()::xid THEN
     RAISE EXCEPTION 'refund recovery: outbox row % was written in a subtransaction', NEW.id USING ERRCODE = '42501', CONSTRAINT = 'refund_recovery_subtransaction';
   END IF;
@@ -360,7 +409,7 @@ BEGIN
   EXECUTE format('GRANT UPDATE ("updatedAt") ON payment TO %s', r);
   EXECUTE format('GRANT UPDATE (status, "failureCode", "completedAt", "providerRefundId", "submittedAt") ON refund_attempt TO %s', r); -- never "workAfter" (F4)
   -- what the decision writes: its application, a D-R1A preserved contradiction, and their audit intents
-  EXECUTE format('GRANT INSERT ON refund_dispatch_application, refund_safety_escalation, outbox, refund_attempt_status_change TO %s', r);
+  EXECUTE format('GRANT INSERT ON refund_dispatch_application, refund_safety_escalation, outbox, refund_attempt_status_change, refund_recovery_write TO %s', r);
   -- registered: from now on its identity refuses it finality, sends and answers, whatever it is granted later
   INSERT INTO refund_recovery_role (role) VALUES (r::oid) ON CONFLICT (role) DO NOTHING;
 END $$;
@@ -372,6 +421,6 @@ DECLARE x record;
 BEGIN
   FOR x IN SELECT r.rolname FROM refund_recovery_role g JOIN pg_roles r ON r.oid = g.role LOOP
     EXECUTE format('REVOKE UPDATE ("workAfter") ON refund_attempt FROM %I', x.rolname);
-    EXECUTE format('GRANT SELECT, INSERT ON refund_attempt_status_change TO %I', x.rolname); -- its status changes are recorded as it writes them
+    EXECUTE format('GRANT SELECT, INSERT ON refund_attempt_status_change, refund_recovery_write TO %I', x.rolname); -- recorded and noted as it writes
   END LOOP;
 END $$;

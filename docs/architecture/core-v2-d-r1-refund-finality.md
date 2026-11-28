@@ -302,6 +302,8 @@ eligibility, no finality rule, no release, no allocation change. Three append-on
     - A login that switched INTO a recovery role writes nothing; the refusal is at write time, so `RESET ROLE` before commit gains nothing.
     - Recovery is recognised by membership of a registered role, so a different login that merely inherits it gets every recovery check
       (Codex review of af43237). Superusers are excluded; they are trusted, as recorded.
+    - Each recovery write is noted at write time, by trigger only, in the append-only `refund_recovery_write` (top-level transaction id). The
+      commit checks then run whatever membership remains at commit (Codex review of b469c75).
     - A `transitioned` application must name a real status change of the same transaction, with the same from and to. The change is recorded by
       trigger in the append-only `refund_attempt_status_change`, which nothing else may write. This holds for both roles.
     - One status change backs exactly one `transitioned` application per attempt and transaction, so a second answer cannot reuse it
