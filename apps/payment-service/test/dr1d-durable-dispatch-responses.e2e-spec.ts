@@ -1292,6 +1292,18 @@ describeWithEnv('Core V2 D-R1D: durable refund dispatch responses — real Postg
         }
       };
       expect(await recTx(twice('recovery'))).toMatchObject({ code: '23514', constraint: 'refund_dispatch_application_effect' });
+      // Codex review of 80e944f: the first application inside a released savepoint does not escape the check (both roles)
+      const viaSavepoint = (by: 'recovery' | 'dispatch') => async (q: pg.PoolClient) => { // the top-level application (o2) is otherwise fully consistent
+        await q.query(`UPDATE refund_attempt SET status = 'submitted', "providerRefundId" = COALESCE("providerRefundId", $2), "submittedAt" = now() WHERE id = $1`, [x.attemptId, o2.providerRefundId]);
+        await q.query('SAVEPOINT application_one');
+        await q.query(`INSERT INTO refund_dispatch_application ("observationId", "refundAttemptId", effect, "attemptStatusBefore", "attemptStatusAfter", "appliedBy", "appliedAt")
+          VALUES ($1, $2, 'transitioned', 'dispatching', 'submitted', '${by}', now())`, [o1.id, x.attemptId]);
+        await q.query('RELEASE SAVEPOINT application_one');
+        await q.query(`INSERT INTO refund_dispatch_application ("observationId", "refundAttemptId", effect, "attemptStatusBefore", "attemptStatusAfter", "appliedBy", "appliedAt")
+          VALUES ($1, $2, 'transitioned', 'dispatching', 'submitted', '${by}', now())`, [o2.id, x.attemptId]);
+      };
+      expect(await recTx(viaSavepoint('recovery'))).toMatchObject({ code: '23514', constraint: 'refund_dispatch_application_subtransaction' });
+      expect(await refusedWith(rtTx(viaSavepoint('dispatch')))).toMatchObject({ code: '23514', constraint: 'refund_dispatch_application_subtransaction' });
       expect(await refusedWith(rtTx(twice('dispatch')))).toMatchObject({ code: '23514', constraint: 'refund_dispatch_application_effect' });
       expect([(await row(x.attemptId)).status, (await applicationsOf(x.attemptId)).length]).toEqual(['dispatching', 0]);
       // the decision itself: the first answer transitions, the second has no effect

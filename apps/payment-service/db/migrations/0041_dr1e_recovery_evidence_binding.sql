@@ -80,6 +80,19 @@ BEGIN
   END LOOP;
 END $$;
 
+-- Codex review of 80e944f (P2): an application row written inside a savepoint carries a subtransaction id, so the per-transaction checks above could
+-- not see it (two answers could then claim one transition). Every application row, of either role, must belong to the top-level transaction.
+CREATE FUNCTION refund_dispatch_application_commit_check() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$
+BEGIN
+  IF (SELECT p.xmin FROM refund_dispatch_application p WHERE p."observationId" = NEW."observationId") IS DISTINCT FROM pg_current_xact_id()::xid THEN
+    RAISE EXCEPTION 'refund_dispatch_application: observation % was applied in a subtransaction', NEW."observationId"
+      USING ERRCODE = '23514', CONSTRAINT = 'refund_dispatch_application_subtransaction';
+  END IF;
+  RETURN NULL;
+END $$;
+CREATE CONSTRAINT TRIGGER refund_dispatch_application_30_top_level AFTER INSERT ON refund_dispatch_application DEFERRABLE INITIALLY DEFERRED
+  FOR EACH ROW EXECUTE FUNCTION refund_dispatch_application_commit_check();
+
 -- ─────────────────────────────────────────────────────────────────────────────────────────────── F3: the application guard (replaces 0040's)
 
 CREATE OR REPLACE FUNCTION refund_dispatch_application_guard() RETURNS trigger LANGUAGE plpgsql SET search_path = pg_catalog, public, pg_temp AS $$

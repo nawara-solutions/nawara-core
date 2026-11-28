@@ -303,7 +303,7 @@ eligibility, no finality rule, no release, no allocation change. Three append-on
     - A `transitioned` application must name a real status change of the same transaction, with the same from and to. The change is recorded by
       trigger in the append-only `refund_attempt_status_change`, which nothing else may write. This holds for both roles.
     - One status change backs exactly one `transitioned` application per attempt and transaction, so a second answer cannot reuse it
-      (Codex review of 14b2cbb).
+      (Codex review of 14b2cbb). Every application row, of either role, must also belong to the top-level transaction (Codex review of 80e944f).
   - Operations: [`docs/runbooks/refund-response-recovery.md`](../runbooks/refund-response-recovery.md). The recovery process refuses to start as such a role. The Payment service no longer runs recovery.
   Remaining trust: the runtime role (the service that made the provider call) keeps the authority D-R1B gave it.
 
