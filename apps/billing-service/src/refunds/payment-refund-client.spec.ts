@@ -219,6 +219,25 @@ describe('HttpPaymentRefundClient.refunds: refund evidence (Core V2 S0-C14 item 
     expect((await read({ attempts: [], refusals: [], authorizations: [], unallocatedFacts: [] }))!.failedAttemptEvidence).toBeNull();
   });
 
+  // Core V2 R3-F2 (Payment 0042): THIS Billing (older than the contract) reading a NEWER Payment: the additive fields are never read and break nothing
+  it('R3-F2 compatibility: finality, finalityBasis and refusalDetail from a newer Payment are ignored; the parsed answer is exactly as before', async () => {
+    const newer = await read({ attempts: [], authorizations: [], unallocatedFacts: [],
+      refusals: [{ refundAttemptId: ATTEMPT2, refundCaseId: CASE, code: 'refund_in_progress', refusedAt: '2026-11-28T00:00:00.000Z', refusalDetail: 'prior_may_still_pay' }],
+      failedAttemptEvidence: [{ refundAttemptId: ATTEMPT, state: 'none', finality: 'certified_final', finalityBasis: 'certified' }] });
+    const older = await read({ attempts: [], authorizations: [], unallocatedFacts: [],
+      refusals: [{ refundAttemptId: ATTEMPT2, refundCaseId: CASE, code: 'refund_in_progress', refusedAt: '2026-11-28T00:00:00.000Z' }],
+      failedAttemptEvidence: [{ refundAttemptId: ATTEMPT, state: 'none' }] });
+    expect(newer).toEqual(older); // byte-for-byte the same parsed view: no decision of this Billing can see the new fields
+    expect(newer!.refusals).toEqual([{ refundAttemptId: ATTEMPT2, code: 'refund_in_progress' }]);
+    expect(newer!.failedAttemptEvidence).toEqual([{ refundAttemptId: ATTEMPT, state: 'none' }]);
+    // a refusal with detail is still the same refusal for the relay, and an absent detail is the same too
+    const client = new HttpPaymentRefundClient({ baseUrl: url, serviceToken: 'billing-token', timeoutMs: 500 });
+    for (const body of [{ statusCode: 409, code: 'refund_in_progress', message: 'm', refusalDetail: 'prior_in_flight' }, { statusCode: 409, code: 'refund_in_progress', message: 'm' }]) {
+      answer = { status: 409, body };
+      expect(await client.relay(PAYMENT, 'k-r3f2', {} as never)).toEqual({ kind: 'refused', code: 'refund_in_progress' });
+    }
+  });
+
   it('R3: a malformed failedAttemptEvidence is \'malformed\' and never throws; the rest of the answer is kept', async () => {
     const base = { attempts: [], refusals: [], authorizations: [], unallocatedFacts: [{ factId: FACT, refundAttemptId: ATTEMPT, amount: 100, currency: 'TND', state: 'pending', blockedReason: null }] };
     for (const bad of [{}, 'x', [null], [{ refundAttemptId: 'x', state: 'none' }], [{ refundAttemptId: ATTEMPT, state: 'clean' }], [{ refundAttemptId: ATTEMPT }],

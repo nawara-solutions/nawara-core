@@ -113,6 +113,54 @@ export class RefundFinalityService {
     return r.notified ? 'notification_pending' : 'none';
   }
 
+  /**
+   * Core V2 R3-F2 (PAY-08 visibility; migration-free): what Payment can state, NOW, about whether a FAILED attempt's failure is certified final. A
+   * READ for the producer and the Owner: it persists nothing, grants nothing, and no decision of Payment reads it (replacement, dispatch and allocation
+   * keep deciding through `blocker` / `dispatchRefusal` / the database). It applies exactly the evidence D-R1B decides with, under the capability lock
+   * (shared, taken by the caller as its transaction's FIRST statement: no revocation can commit during the read, and one being written is waited for),
+   * and fails closed: the FIRST failing check is the basis, and anything unexpected is `not_final`. Between its statements only changes that make an
+   * attempt LESS final can commit (a fact, a notification); nothing can make it more final (finality rows need an in-flight attempt, revocations the
+   * exclusive lock), so a `certified_final` is never reached from evidence read at two moments that disagree.
+   *   no_finality_record          no finality evidence for this attempt (every historical, uncertified or RECOVERED failure: D-R1D/E record none)
+   *   finality_record_inconsistent evidence that does not match the attempt (provider or failure code)
+   *   certificate_not_in_force    its certificate is not in force now in the database mirror (revoked, expired, unknown)
+   *   registry_not_final          the reviewed code registry / adapter no longer grants that finality
+   *   evidence_unresolved         refund evidence under the attempt or its exact provider reference (a fact, or R3 state other than `none`)
+   *   database_not_final          the database's own decision (`refund_attempt_may_still_pay`) still says it may pay
+   *   attempt_not_failed          the attempt is no longer `failed` in this snapshot
+   *   certified                   every check passed: `certified_final`
+   * A later read may differ (a revocation flips it): the value is a point-in-time statement, never a guarantee.
+   */
+  async finalityOf(q: Queryable, attemptId: string): Promise<{ state: FailedAttemptEvidenceState; finality: 'certified_final' | 'not_final'; finalityBasis: FinalityBasis }> {
+    const at = await this.context(q);
+    const { rows } = await q.query<{ status: string; provider: string; providerRefundId: string | null; hasRecord: boolean; consistent: boolean | null;
+      inForce: boolean | null; factEvidence: boolean; mayStillPay: boolean; record: RefundFailureFinalityRecord | null }>(
+      `SELECT a.status, a.provider, a."providerRefundId",
+              n."refundAttemptId" IS NOT NULL AS "hasRecord",
+              (n.provider = a.provider AND n."failureCode" IS NOT DISTINCT FROM a."failureCode") AS consistent,
+              refund_capability_certificate_in_force(n."certificateId", n."certificateVersion", n."certificateFingerprint", a.provider, n.observation, $2) AS "inForce",
+              (EXISTS (SELECT 1 FROM provider_transaction_fact f WHERE f.kind = 'refund' AND f."refundAttemptId" = a.id)
+                OR EXISTS (SELECT 1 FROM provider_transaction_fact f WHERE f.kind = 'refund' AND f.provider = a.provider AND f."providerTxnId" = a."providerRefundId")) AS "factEvidence",
+              refund_attempt_may_still_pay(a.id, $2) AS "mayStillPay",
+              CASE WHEN n."refundAttemptId" IS NULL THEN NULL ELSE jsonb_build_object('certificateId', n."certificateId", 'certificateVersion', n."certificateVersion",
+                'fingerprint', n."certificateFingerprint", 'observation', n.observation, 'failureCode', n."failureCode") END AS record
+         FROM refund_attempt a LEFT JOIN refund_attempt_failure_finality n ON n."refundAttemptId" = a.id
+        WHERE a.id = $1`, [attemptId, at.now]);
+    const r = rows[0];
+    // the evidence state is computed ONCE and is both the entry's `state` and the evidence check below: the two can never disagree
+    const state: FailedAttemptEvidenceState = r ? await this.evidenceAfterFailure(q, { id: attemptId, provider: r.provider, providerRefundId: r.providerRefundId }) : 'unknown';
+    const notFinal = (finalityBasis: FinalityBasis) => ({ state, finality: 'not_final' as const, finalityBasis });
+    if (!r || r.status !== 'failed') return notFinal('attempt_not_failed');
+    if (!r.hasRecord) return notFinal('no_finality_record');
+    if (r.consistent !== true) return notFinal('finality_record_inconsistent');
+    if (r.inForce !== true) return notFinal('certificate_not_in_force');
+    if (!failureFinalityOf(r.record, this.providers.tryGet(r.provider), at).final) return notFinal('registry_not_final');
+    if (r.factEvidence) return notFinal('evidence_unresolved');
+    if (state !== 'none') return notFinal('evidence_unresolved');
+    if (r.mayStillPay) return notFinal('database_not_final');
+    return { state, finality: 'certified_final', finalityBasis: 'certified' };
+  }
+
   /** Every attempt of the payment or the capture that may still pay (neither layer alone can clear one). */
   private async mayStillPay(q: Queryable, t: Pick<RefundTarget, 'attemptId' | 'paymentId' | 'captureFactId'>): Promise<Array<ScopeRow & { reason: string }>> {
     const at = await this.context(q);
@@ -210,6 +258,12 @@ export class RefundFinalityService {
     return producer('last_capture', failed);
   }
 }
+
+/** Core V2 R3-F2: the bounded basis of a PAY-08 finality statement (see `RefundFinalityService.finalityOf`). */
+export type FinalityBasis = 'certified' | 'no_finality_record' | 'finality_record_inconsistent' | 'certificate_not_in_force' | 'registry_not_final'
+  | 'evidence_unresolved' | 'database_not_final' | 'attempt_not_failed';
+export const FINALITY_BASES: readonly FinalityBasis[] = ['certified', 'no_finality_record', 'finality_record_inconsistent', 'certificate_not_in_force',
+  'registry_not_final', 'evidence_unresolved', 'database_not_final', 'attempt_not_failed'];
 
 /** Core V2 D-R1C (0038): the six causes of a refused dispatch. */
 export type DispatchBlockingCause = 'prior_may_still_pay' | 'last_capture_may_still_pay' | 'prior_registry_not_final' | 'last_capture_registry_not_final'

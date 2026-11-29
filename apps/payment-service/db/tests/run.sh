@@ -310,3 +310,23 @@ psql -q -v ON_ERROR_STOP=1 -d "$db" -f "$mig/0041_dr1e_recovery_evidence_binding
 [ "$(psql -Atq -d "$db" -c "SELECT count(*) FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND prosecdef")" -eq 0 ] || fail "0041: a SECURITY DEFINER function exists"
 psql -q -d "$db" -c "DROP OWNED BY $rrole; DROP ROLE $rrole;" >/dev/null 2>&1 || true
 echo "PASS: 0041 applies over history unchanged; workAfter withdrawn from a role 0040 registered; no SECURITY DEFINER function exists"
+
+echo "== migration: Core V2 R3-F2 — 0042 applies over history, changes no refusal, backfills no detail; a detail with another code is refused =="
+newdb r3f2mig; db="$DBNAME"
+for f in "$kitmig"/*.sql "$mig"/[0-9]*.sql; do case "$(basename "$f")" in 0042_*) continue ;; esac; psql -q -v ON_ERROR_STOP=1 -d "$db" -f "$f"; done
+psql -q -v ON_ERROR_STOP=1 -d "$db" -f "$here/invariants.sql" >/dev/null
+# LABELLED FIXTURE: historical refusals of two codes (triggers off), so the history is not empty
+psql -q -v ON_ERROR_STOP=1 -d "$db" -c "BEGIN; SET LOCAL session_replication_role = replica;
+INSERT INTO refund_attempt_refusal (id, \"paymentId\", producer, \"refundCaseId\", code) SELECT gen_random_uuid(), id, producer, gen_random_uuid(), 'refund_in_progress' FROM payment ORDER BY id LIMIT 1;
+INSERT INTO refund_attempt_refusal (id, \"paymentId\", producer, \"refundCaseId\", code) SELECT gen_random_uuid(), id, producer, gen_random_uuid(), 'refund_amount_not_full' FROM payment ORDER BY id LIMIT 1;
+COMMIT;"
+snapshot_r3f2() { psql -Atq -d "$db" -c "SELECT md5(COALESCE(string_agg((to_jsonb(r) - 'refusalDetail')::text, ',' ORDER BY id), '')) FROM refund_attempt_refusal r"; }
+[ "$(psql -Atq -d "$db" -c "SELECT count(*) FROM refund_attempt_refusal")" -ge 2 ] || fail "0042 history fixture: no refusal"
+before="$(snapshot_r3f2)"
+psql -q -v ON_ERROR_STOP=1 -d "$db" -f "$mig/0042_r3f2_refusal_detail.sql" || fail "0042 does not apply over history"
+[ "$before" = "$(snapshot_r3f2)" ] || fail "0042 changed a historical refusal"
+[ "$(psql -Atq -d "$db" -c "SELECT count(*) FROM refund_attempt_refusal WHERE \"refusalDetail\" IS NOT NULL")" -eq 0 ] || fail "0042 backfilled a detail"
+out="$(psql -q -v ON_ERROR_STOP=1 -d "$db" -c "INSERT INTO refund_attempt_refusal (id, \"paymentId\", producer, \"refundCaseId\", code, \"refusalDetail\")
+  SELECT gen_random_uuid(), id, producer, gen_random_uuid(), 'refund_amount_not_full', 'prior_in_flight' FROM payment ORDER BY id LIMIT 1" 2>&1)" && fail "0042: a detail with another code was accepted"
+grep -q "refund_attempt_refusal_detail" <<<"$out" || fail "0042: refused for another reason: $out"
+echo "PASS: 0042 applies over history; every refusal unchanged, no detail backfilled; a detail with another code is refused"

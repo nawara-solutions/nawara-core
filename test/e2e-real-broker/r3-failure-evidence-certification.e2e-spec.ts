@@ -935,7 +935,7 @@ describeWithEnv(
         expect(await caseCount('chargeback_refund_exposure', disputeId)).toBe(1);
         expect(await n(billingAdmin, `SELECT count(*) AS n FROM loss_effect_attestation WHERE "disputeId" = $1`, [disputeId])).toBe(0);
         const read = await pay08(p.paymentId);
-        expect(read.failedAttemptEvidence).toEqual([{ refundAttemptId: r.attemptId, state: 'unmatched_fact' }]);
+        expect(read.failedAttemptEvidence).toEqual([{ refundAttemptId: r.attemptId, state: 'unmatched_fact', finality: 'not_final', finalityBasis: 'evidence_unresolved' }]); // R3-F2 (additive): never final
         for (const leak of [u.factId, r.txn]) expect(JSON.stringify(read.failedAttemptEvidence), leak).not.toContain(leak);
         const waiting = await waitingOf(disputeId);
         for (const leak of [u.factId, r.txn]) expect(JSON.stringify(waiting), leak).not.toContain(leak);
@@ -953,7 +953,7 @@ describeWithEnv(
       const { p } = await buy('direct');
       const r = await failedAttempt(p);
       await unmatched(`simr_${randomUUID()}`, p.amount);
-      expect((await pay08(p.paymentId)).failedAttemptEvidence).toEqual([{ refundAttemptId: r.attemptId, state: 'none' }]);
+      expect((await pay08(p.paymentId)).failedAttemptEvidence).toEqual([{ refundAttemptId: r.attemptId, state: 'none', finality: 'certified_final', finalityBasis: 'certified' }]); // R3-F2: modelled finality
       const disputeId = await dispute(p.paymentId, p.amount);
       await effectApplied(disputeId);
       expect(await markers(r.attemptId)).toBe(0);
@@ -1027,7 +1027,7 @@ describeWithEnv(
       await unmatched(r1.txn, p.amount);
       const fae = (await pay08(p.paymentId)).failedAttemptEvidence as { refundAttemptId: string; state: string }[];
       expect(fae.sort((x, y) => x.refundAttemptId.localeCompare(y.refundAttemptId))).toEqual(
-        [{ refundAttemptId: r1.attemptId, state: 'unmatched_fact' }, { refundAttemptId: a2, state: 'none' }].sort((x, y) => x.refundAttemptId.localeCompare(y.refundAttemptId)));
+        [{ refundAttemptId: r1.attemptId, state: 'unmatched_fact', finality: 'not_final', finalityBasis: 'evidence_unresolved' }, { refundAttemptId: a2, state: 'none', finality: 'certified_final', finalityBasis: 'certified' }].sort((x, y) => x.refundAttemptId.localeCompare(y.refundAttemptId)));
       const disputeId = await dispute(p.paymentId, p.amount);
       await held(disputeId, 'refund_evidence_after_failure');
       expect(await markers(r1.attemptId)).toBe(1);
@@ -1041,7 +1041,7 @@ describeWithEnv(
       const r2 = await failedAttempt(p2);
       await unmatched(r1.txn, p1.amount);
       const read2 = await pay08(p2.paymentId);
-      expect(read2.failedAttemptEvidence).toEqual([{ refundAttemptId: r2.attemptId, state: 'none' }]);
+      expect(read2.failedAttemptEvidence).toEqual([{ refundAttemptId: r2.attemptId, state: 'none', finality: 'certified_final', finalityBasis: 'certified' }]);
       for (const leak of [r1.txn, r1.attemptId, p1.paymentId]) expect(JSON.stringify(read2), leak).not.toContain(leak);
       const d2 = await dispute(p2.paymentId, p2.amount);
       await effectApplied(d2);
@@ -1069,7 +1069,7 @@ describeWithEnv(
       const da = await dispute(pa.paymentId, pa.amount);
       await effectApplied(da);
       const readA = await pay08(pa.paymentId);
-      expect(readA.failedAttemptEvidence).toEqual([{ refundAttemptId: ra.attemptId, state: 'none' }]);
+      expect(readA.failedAttemptEvidence).toEqual([{ refundAttemptId: ra.attemptId, state: 'none', finality: 'certified_final', finalityBasis: 'certified' }]);
       for (const leak of [txnX, x.attemptId, px.paymentId, owners.x.company, u.factId]) expect(JSON.stringify(readA), leak).not.toContain(leak);
       expect(await ownerSeesAnywhere(owners.a, [u.factId, txnX, x.attemptId])).toEqual([]);
       expect(await ownerSeesAnywhere(owners.x, [u.factId, txnX])).toEqual([]);

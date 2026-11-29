@@ -325,6 +325,46 @@ eligibility, no finality rule, no release, no allocation change. Three append-on
 **Tests:** `test/dr1d-durable-dispatch-responses.e2e-spec.ts` (two instances as the runtime role), the rewritten C9 of
 `test/dr1a-refund-capabilities.e2e-spec.ts`, and the `0039` history section of `db/tests/run.sh`.
 
+## 4c. R3-F2: PAY-08 finality visibility and refusal detail (implemented, development and simulation only; contract only)
+
+The Owner's GO of 2026-11-28 (design Revision 3), migration `0042`. No decision of Payment or Billing reads either field. Billing's chargeback-effect
+eligibility is unchanged (NO-GO), and so are D-R1B, D-R1C and D-R1D/E.
+
+- **PAY-08 `failedAttemptEvidence[]`** (producer only, failed attempts only) gains `finality` (`certified_final` | `not_final`) and `finalityBasis`.
+  - **When computed:** at read time (`RefundFinalityService.finalityOf`), in a READ ONLY transaction whose first statement takes the capability lock,
+    shared: no revocation can commit during the read.
+  - **Which evidence:** exactly the evidence D-R1B decides with, failing closed. The first failing check is the basis:
+
+    | Basis | Meaning |
+    | --- | --- |
+    | `attempt_not_failed` | the attempt is no longer `failed` |
+    | `no_finality_record` | every historical, uncertified or recovered failure |
+    | `finality_record_inconsistent` | the record does not match the attempt (provider or failure code) |
+    | `certificate_not_in_force` | the certificate is revoked, expired or unknown |
+    | `registry_not_final` | the code registry or adapter no longer grants it |
+    | `evidence_unresolved` | a refund fact, or an R3 state other than `none`, under the attempt or its exact reference |
+    | `database_not_final` | `refund_attempt_may_still_pay` still says it may pay |
+    | `certified` | every check passed |
+
+  - **Consistency:** the entry's `state` and its evidence check are one computation. Between statements only changes that make an attempt less final
+    can commit, so a `certified_final` never comes from two disagreeing moments.
+  - **Writes:** nothing is persisted.
+  - **What it is:** a point-in-time statement, never an authorization.
+- **`refusalDetail`** (`refund_attempt_refusal."refusalDetail"`, nullable): `prior_may_still_pay` when the blocker is a failed attempt that may still
+  pay, `prior_in_flight` when it is still in flight.
+  - Allowed only with `refund_in_progress` (CHECK); historical rows stay NULL.
+  - Returned in the 409 body (through `PaymentExceptionFilter`, an allow-list of this one field), in PAY-08 refusal entries (`null` when absent) and on
+    replay.
+  - The code, its HTTP status and every other refusal are unchanged.
+- **Compatibility:** Billing's current client ignores the additive fields; a contract test proves its parsed view is unchanged. A newer Billing reads
+  an absent field as unknown.
+- **Chargeback effects (unchanged):**
+  - Option A (proceed and detect) stays the documented interim double-loss risk.
+  - Option B (fail-closed waiting) is a proposal.
+  - Option C (Owner risk acceptance) is deferred.
+
+  B or C each needs a separate Owner policy GO.
+
 ## 5. Provider certification requirements (Q3)
 
 A `provider`-scope certificate is added only by a reviewed PR that the Owner merges, with:

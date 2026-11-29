@@ -87,6 +87,7 @@ describeWithEnv('Payment re-emission preparation (real PostgreSQL)', ['TEST_DATA
       '0039_dr1d_durable_dispatch_responses.sql', // Core V2 D-R1D: durable refund dispatch sends, answers and their applications (evidence only)
       '0040_dr1e_recovery_authority.sql', // Core V2 D-R1E: recovery has no authority to create refund failure finality (separate role)
       '0041_dr1e_recovery_evidence_binding.sql', // Core V2 D-R1E F1-F6: every recovery write bound to stored evidence (no new event or rule)
+      '0042_r3f2_refusal_detail.sql', // Core V2 R3-F2: the nullable detail of refund_in_progress (contract only; no rule change)
     ]);
     const cols = await db.query(`SELECT table_name, column_name FROM information_schema.columns WHERE table_name LIKE 'payment_reemission%' ORDER BY table_name, ordinal_position`);
     expect(cols.rows.map((r) => `${r.table_name}.${r.column_name}`)).toStrictEqual([

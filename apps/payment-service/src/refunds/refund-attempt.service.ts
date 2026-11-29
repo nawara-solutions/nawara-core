@@ -10,7 +10,7 @@ import { PAYMENT_MESSAGES } from '../messages.js';
 import type { PaymentRow } from '../payments/payment.types.js';
 import { ProviderRegistry } from '../providers/provider-registry.js';
 import { disputeExposure } from '../disputes/dispute.types.js';
-import { RefundFinalityService } from './refund-finality.service.js';
+import { RefundFinalityService, type FinalityBasis } from './refund-finality.service.js';
 import { RECEIPT_AUTHORITY, type ReceiptAuthority, type ReceiptConsumption } from './receipt-authority.js';
 import { bindingOf, receiptDigest, type RefundAttemptRow, type RefundReason } from './refund.types.js';
 
@@ -74,7 +74,17 @@ const REFUSAL_MESSAGE: Record<RefusalCode, keyof typeof PAYMENT_MESSAGES> = {
   refund_dispute_open: 'refundDisputeOpen', refund_in_progress: 'refundInProgress', refund_already_recorded: 'refundAlreadyRecorded',
   refund_case_completed: 'refundCaseCompleted', refund_capture_not_eligible: 'refundCaptureNotEligible',
 };
-export const refusalError = (code: RefusalCode) => paymentError(REFUSAL_STATUS[code], code, PAYMENT_MESSAGES[REFUSAL_MESSAGE[code]]);
+/** Core V2 R3-F2 (0042): which earlier attempt shape refused a new one with `refund_in_progress` (information only; no decision reads it). */
+export type RefusalDetail = 'prior_may_still_pay' | 'prior_in_flight';
+export const REFUSAL_DETAILS: readonly RefusalDetail[] = ['prior_may_still_pay', 'prior_in_flight'];
+/** The detail of a blocker: a FAILED attempt that may still pay (D-R1B), or one still in flight. */
+export const refusalDetailOf = (blockerStatus: string): RefusalDetail => (blockerStatus === 'failed' ? 'prior_may_still_pay' : 'prior_in_flight');
+/** The refusal, unchanged (status, code, message); Core V2 R3-F2: `refund_in_progress` also carries its nullable `refusalDetail`. */
+export const refusalError = (code: RefusalCode, detail: RefusalDetail | null = null) => {
+  const e = paymentError(REFUSAL_STATUS[code], code, PAYMENT_MESSAGES[REFUSAL_MESSAGE[code]]);
+  if (code === 'refund_in_progress' && detail) Object.assign(e.getResponse() as object, { refusalDetail: detail });
+  return e;
+};
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const OPERATION = 'refund_attempt.create';
@@ -140,12 +150,13 @@ export class RefundAttemptService {
       if (raced) return { kind: 'existing' as const, attempt: raced };
       const verdict = input.captureFactId ? await this.verifyCapture(q, payment, input, input.captureFactId) : await this.verify(q, payment, input);
       if ('refusal' in verdict) {
+        const detail = verdict.refusal === 'refund_in_progress' ? (verdict.detail ?? null) : null;
         await q.query(
-          `INSERT INTO refund_attempt_refusal (id, "paymentId", producer, "refundCaseId", code) VALUES ($1, $2, $3, $4, $5)`,
-          [input.refundAttemptId, paymentId, caller, input.refundCaseId, verdict.refusal],
+          `INSERT INTO refund_attempt_refusal (id, "paymentId", producer, "refundCaseId", code, "refusalDetail") VALUES ($1, $2, $3, $4, $5, $6)`,
+          [input.refundAttemptId, paymentId, caller, input.refundCaseId, verdict.refusal, detail],
         );
         await this.reserveKey(q, caller, key, requestHash, REFUSAL_STATUS[verdict.refusal], 'refund_attempt_refusal', input.refundAttemptId);
-        return { kind: 'refused' as const, code: verdict.refusal };
+        return { kind: 'refused' as const, code: verdict.refusal, detail };
       }
       const { rows: inserted } = await q.query<RefundAttemptRow>(
         `INSERT INTO refund_attempt (id, "paymentId", producer, "refundCaseId", "companyId", amount, currency, reason, "legalOverride", "captureFactId",
@@ -159,7 +170,7 @@ export class RefundAttemptService {
     });
     if (outcome.kind === 'refused') {
       this.log.warn(`refund_attempt_refused refundAttempt=${input.refundAttemptId} payment=${paymentId} reason=${outcome.code}`);
-      throw refusalError(outcome.code);
+      throw refusalError(outcome.code, outcome.detail);
     }
     this.log.log(`refund_attempt_intent refundAttempt=${input.refundAttemptId} payment=${paymentId} case=${input.refundCaseId}`);
     return { attempt: await this.authorize(outcome.attempt, digest, receiptSecret, ctx), created: outcome.kind === 'created' };
@@ -174,12 +185,12 @@ export class RefundAttemptService {
     const { rows: keys } = await q.query<{ requestHash: string }>(
       `SELECT "requestHash" FROM idempotency_key WHERE caller = $1 AND operation = $2 AND key = $3`, [`service:${caller}`, OPERATION, key]);
     if (keys[0] && keys[0].requestHash !== requestHash) throw paymentError(422, 'idempotency_key_reused', PAYMENT_MESSAGES.idempotencyKeyReused);
-    const { rows: refused } = await q.query<{ paymentId: string; producer: string; refundCaseId: string; code: RefusalCode }>(
-      `SELECT "paymentId", producer, "refundCaseId", code FROM refund_attempt_refusal WHERE id = $1`, [input.refundAttemptId]);
+    const { rows: refused } = await q.query<{ paymentId: string; producer: string; refundCaseId: string; code: RefusalCode; refusalDetail: RefusalDetail | null }>(
+      `SELECT "paymentId", producer, "refundCaseId", code, "refusalDetail" FROM refund_attempt_refusal WHERE id = $1`, [input.refundAttemptId]);
     if (refused[0]) {
       const r = refused[0];
       if (r.paymentId !== paymentId || r.producer !== caller || r.refundCaseId !== input.refundCaseId) throw attemptConflict();
-      throw refusalError(r.code);
+      throw refusalError(r.code, r.refusalDetail); // the stored refusal, answered again exactly (a refusal before 0042 has no detail)
     }
     const { rows } = await q.query<RefundAttemptRow>('SELECT * FROM refund_attempt WHERE id = $1', [input.refundAttemptId]);
     const a = rows[0];
@@ -203,7 +214,7 @@ export class RefundAttemptService {
    * R6B-2, under the payment's row lock: Payment's own evidence that the payment is refundable in full, independently of Billing. Every
    * refusal here is definitive for this attempt id (recorded by the caller).
    */
-  private async verify(q: Queryable, p: PaymentRow, input: RefundRequestInput): Promise<{ refusal: RefusalCode } | Verified> {
+  private async verify(q: Queryable, p: PaymentRow, input: RefundRequestInput): Promise<{ refusal: RefusalCode; detail?: RefusalDetail } | Verified> {
     if (p.status !== 'succeeded' || p.settledMethod !== 'gateway' || p.sellerType !== 'company' || !UUID.test(p.sellerId) || p.liveMode !== false
       || !p.purpose || !REFUNDABLE_PURPOSES.has(p.purpose) || !p.succeededAttemptId) {
       return { refusal: 'payment_not_refundable' };
@@ -245,7 +256,7 @@ export class RefundAttemptService {
     const prior = await this.finality.blocker(q, { attemptId: null, paymentId: p.id, captureFactId: capture.id, captureSpecific: false });
     if (prior) {
       this.log.warn(`refund_prior_may_still_pay payment=${p.id} refundAttempt=${input.refundAttemptId} prior=${prior.attemptId} status=${prior.status} reason=${prior.reason} — no replacement (D-R1B)`);
-      return { refusal: 'refund_in_progress' };
+      return { refusal: 'refund_in_progress', detail: refusalDetailOf(prior.status) };
     }
     return { captureFactId: capture.id, provider: capture.provider, capturedAttemptId: p.succeededAttemptId };
   }
@@ -257,7 +268,7 @@ export class RefundAttemptService {
    * capture's own, no refund of THIS captured money exists or is in flight, the payment's dispute exposure is clear, and a second capture of
    * the settling attempt is refunded only while another capture of that attempt stays unrefunded (the sale's money).
    */
-  private async verifyCapture(q: Queryable, p: PaymentRow, input: RefundRequestInput, factId: string): Promise<{ refusal: RefusalCode } | Verified> {
+  private async verifyCapture(q: Queryable, p: PaymentRow, input: RefundRequestInput, factId: string): Promise<{ refusal: RefusalCode; detail?: RefusalDetail } | Verified> {
     if (!['succeeded', 'failed', 'expired', 'cancelled'].includes(p.status) || p.sellerType !== 'company' || !UUID.test(p.sellerId) || p.liveMode !== false
       || !p.purpose || !REFUNDABLE_PURPOSES.has(p.purpose)) {
       return { refusal: 'payment_not_refundable' };
@@ -279,7 +290,11 @@ export class RefundAttemptService {
     const provider = this.providers.tryGet(c.provider);
     if (!provider?.capabilities.refunds || !provider.refund || !provider.fetchRefundStatus) return { refusal: 'payment_not_refundable' };
     if (c.refund === 'refunded') return { refusal: 'refund_already_recorded' };
-    if (c.refund === 'in_progress') return { refusal: 'refund_in_progress' };
+    if (c.refund === 'in_progress') {
+      // Core V2 R3-F2: the same blocker `captureEvidence` found (same lock, same transaction), only to name its shape
+      const b = await this.finality.blocker(q, { attemptId: null, paymentId: p.id, captureFactId: c.factId, captureSpecific: c.basis !== 'settling_capture' });
+      return { refusal: 'refund_in_progress', ...(b ? { detail: refusalDetailOf(b.status) } : {}) };
+    }
     return { captureFactId: c.factId, provider: c.provider, capturedAttemptId: c.capturedAttemptId };
   }
 
@@ -476,8 +491,8 @@ export class RefundAttemptService {
     this.assertEnabled();
     const { rows: attempts } = await this.db.query<RefundAttemptRow>(`SELECT * FROM refund_attempt WHERE "paymentId" = $1 ORDER BY "requestedAt", id`, [paymentId]);
     const refusals = includeRefusals
-      ? (await this.db.query<{ id: string; refundCaseId: string; code: string; refusedAt: Date }>(
-          `SELECT id, "refundCaseId", code, "refusedAt" FROM refund_attempt_refusal WHERE "paymentId" = $1 ORDER BY "refusedAt", id`, [paymentId])).rows
+      ? (await this.db.query<{ id: string; refundCaseId: string; code: string; refusedAt: Date; refusalDetail: RefusalDetail | null }>(
+          `SELECT id, "refundCaseId", code, "refusedAt", "refusalDetail" FROM refund_attempt_refusal WHERE "paymentId" = $1 ORDER BY "refusedAt", id`, [paymentId])).rows
       : null;
     // Core V2 S6c (R6C-12): the authorizations with their verified allocations; for the producer, the refund facts not (yet) allocated
     const { rows: authorizations } = await this.db.query<{ id: string; refundAttemptId: string; refundCaseId: string; approvedAmount: string; currency: string;
@@ -524,18 +539,30 @@ export class RefundAttemptService {
    *   `notification_pending`  a signature-verified refund notification naming that reference that is not this attempt's own processed report;
    *   `none`                  checked, and none of the above (or the attempt holds no provider reference: nothing can name it).
    */
-  private async failedAttemptEvidence(attempts: RefundAttemptRow[]): Promise<{ refundAttemptId: string; state: FailedAttemptEvidenceState }[]> {
-    const out: { refundAttemptId: string; state: FailedAttemptEvidenceState }[] = [];
-    for (const a of attempts) {
-      if (a.status !== 'failed') continue;
-      out.push({ refundAttemptId: a.id, state: await this.finality.evidenceAfterFailure(this.db, a) });
-    }
-    return out;
+  private async failedAttemptEvidence(attempts: RefundAttemptRow[]): Promise<FailedAttemptEvidenceEntry[]> {
+    const failed = attempts.filter((a) => a.status === 'failed');
+    if (failed.length === 0) return [];
+    // Core V2 R3-F2: one READ-ONLY transaction whose FIRST statement takes the capability lock (shared): no revocation can commit while the entries are
+    // read (see finalityOf). Nothing is written; no decision reads these fields.
+    return this.db.tx(async (q) => {
+      await q.query('SET TRANSACTION READ ONLY');
+      await q.query('SELECT pg_advisory_xact_lock_shared(refund_capability_lock_key())');
+      const out: FailedAttemptEvidenceEntry[] = [];
+      for (const a of failed) out.push({ refundAttemptId: a.id, ...(await this.finality.finalityOf(q, a.id)) });
+      return out;
+    });
   }
 }
 
 /** Core V2 R3 (PAY-08 I): what Payment can state about a failed refund attempt's own provider reference after its failure. */
 export type FailedAttemptEvidenceState = 'unmatched_fact' | 'notification_pending' | 'none' | 'unknown';
+/** Core V2 R3 / R3-F2 (PAY-08): one failed attempt's evidence state and, additively, its point-in-time finality statement. */
+export interface FailedAttemptEvidenceEntry {
+  refundAttemptId: string;
+  state: FailedAttemptEvidenceState;
+  finality: 'certified_final' | 'not_final';
+  finalityBasis: FinalityBasis;
+}
 
 /** What a verified request may insert: the capture it returns and the attempt its refund facts are bound to. */
 interface Verified { captureFactId: string; provider: string; capturedAttemptId: string }
