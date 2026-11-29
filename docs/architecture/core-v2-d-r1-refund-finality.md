@@ -385,6 +385,31 @@ controller-level `RefundOwnerGuard` and the same Company and Platform check (`ow
   and never call it. Tests show `certified_final` never releases a held effect and `not_final` never holds a clean one (Option A unchanged).
 - **Scope:** this read only; the case read and the list are unchanged and make no Payment read. A foreign Owner is refused before any Payment read.
 
+### 4e. R3-F2 B-0: certificate metadata and the Owner-only Option B impact report (implemented, development and simulation only; report only)
+
+The Owner's GO of 2026-11-29 ("R3-F2 B-0 report-only package"). Option A stays in force; no automatic hold, guard, eligibility, Payment replacement,
+dispatch, recovery or allocation behaviour changes. No migration.
+
+- **PAY-08 (Payment, additive):** each `failedAttemptEvidence` entry also carries `certificate`: `null` when the failed attempt has no finality record
+  consistent with it (every historical, uncertified or recovered failure), otherwise `{ id, version, expiresAt, status }` for the certificate that
+  record names, as the database mirror states it in the same read, instant and capability lock as `finality`. `status` is `in_force`, `revoked`,
+  `expired`, `not_yet_valid`, `not_covering` or `unregistered` (the record names an identity the mirror lacks); `in_force` agrees with the
+  in-force check or nothing is stated, and `certified_final` additionally requires it. Never the fingerprint, content or approval reference; never
+  an authorization; no decision reads it. An older Billing ignores the field.
+- **Billing report:** `GET /billing/admin/option-b-impact?after=&limit=&paymentId=` under the same `RefundOwnerGuard`. For the verified Owner's
+  Company (the invoice's Company seller, never a parameter), each verified loss qualifying for one of the two effects Option B would hold
+  (`direct_chargeback_write_off`; the assisted first full loss's `recovery_obligation`): the effect's state (`applied` = retrospective risk
+  observation, never a reversal candidate; `not_applied` = prospective, with its waiting case), each failed relay of the movement with Payment's
+  current `finality`, `finalityBasis` and certificate, and Option B's hypothetical result `would_wait` | `could_proceed` | `unknown` with a reason.
+  Only Option B's added condition is assessed; Option A's gates are not re-evaluated.
+- **Fail closed:** missing, malformed, conflicting (a certificate contradicting the basis, an expired or non-`in_force` certificate beside
+  `certified_final`, an attempt Payment says is not failed) or unavailable evidence is `unknown`, never `could_proceed`. A failed Payment read is
+  counted in `evaluation.paymentReads.failed` and the page is `complete: false`.
+- **Bounded:** keyset pages of 1 to 25 losses (one SQL statement), at most one PAY-08 read per distinct payment per page, the Platform verified live
+  BEFORE Payment is asked about a loss, 20 reports per Owner per minute (a constant; 429). Nothing is stored or cached (`no-store`).
+- **Isolation:** no worker, guard, evidence reader or decision path imports the report (a source test); tests show its answers never change an
+  effect and a foreign Owner sees no item, count or Payment read.
+
 ## 5. Provider certification requirements (Q3)
 
 A `provider`-scope certificate is added only by a reviewed PR that the Owner merges, with:

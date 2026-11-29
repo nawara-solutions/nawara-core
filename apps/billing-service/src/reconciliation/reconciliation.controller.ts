@@ -5,6 +5,7 @@ import { requestTransitionContext } from '../domain/actors.js';
 import { idempotencyKey } from '../fees/fee-input.js';
 import { RefundOwner, RefundOwnerGuard, type VerifiedRefundOwner } from '../refunds/refund-owner.guard.js';
 import { ACKNOWLEDGEMENT_REASONS, CASE_TYPES } from './reconciliation-cases.js';
+import { OPTION_B_IMPACT_MAX_LIMIT, OptionBImpactReport } from './option-b-impact.service.js';
 import { ReconciliationService } from './reconciliation.service.js';
 import { RecoverySuspensionService } from './recovery-suspension.service.js';
 
@@ -22,6 +23,15 @@ const F2_FIELD = '{ caseId, caseType, kind: current_observation, terminalFinanci
   + '(Payment\'s bounded basis, or null) }] } for each refund relay of the loss\'s captured movement that Billing mirrors failed. Payment\'s point-in-time statement '
   + 'from a fresh read, never stored or cached; a later read may differ. No refund, relay or chargeback-effect decision reads it, and it authorizes, releases '
   + 'or overrides nothing.';
+// Core V2 R3-F2 B-0 (REPORT ONLY): the hypothetical Option B impact report
+const B0_FIELD = '{ kind: option_b_impact_report, reportOnly: true, policyInForce: option_a, terminalFinancialFact: false, source: payment_pay08, observedAt, '
+  + 'evaluation: { losses, paymentReads: { attempted, answered, failed }, complete }, page: { limit, next }, items: [{ disputeId, paymentId, amount, currency, '
+  + 'lossRecordedAt, effect: { category (direct_chargeback_write_off | recovery_obligation), state (applied | not_applied), waitingCaseId }, assessmentKind '
+  + '(prospective | retrospective), automaticAction: none, refundAttempts: [{ refundAttemptId, finality, finalityBasis, certificateStated, certificate '
+  + '({ id, version, expiresAt, status } or null), assessment (not_final | certified_final | unknown), reason }], optionB: { result (would_wait | could_proceed | '
+  + 'unknown), reason } }] }. A hypothesis of what Option B\'s one added condition would conclude NOW, from fresh Payment reads: never stored or cached, read by '
+  + 'no decision; missing, malformed, conflicting or unavailable evidence is unknown, never could_proceed; an applied effect is a retrospective risk observation, '
+  + 'never a reversal candidate. It creates, holds, releases, overrides or allocates nothing.';
 const ownerContext = (owner: VerifiedRefundOwner) => requestTransitionContext({ type: 'user', id: owner.userId, userKind: 'owner' });
 const asBody = (body: unknown): Record<string, unknown> => (body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : {});
 
@@ -34,7 +44,7 @@ const asBody = (body: unknown): Record<string, unknown> => (body && typeof body 
 @Controller('billing/admin')
 @UseGuards(RefundOwnerGuard)
 export class ReconciliationController {
-  constructor(private readonly reconciliation: ReconciliationService, private readonly suspensions: RecoverySuspensionService) {}
+  constructor(private readonly reconciliation: ReconciliationService, private readonly suspensions: RecoverySuspensionService, private readonly optionB: OptionBImpactReport) {}
 
   @Get('reconciliation-cases')
   @Header('Cache-Control', 'no-store')
@@ -75,6 +85,23 @@ export class ReconciliationController {
   @ApiResponse({ status: 404, description: 'not_found: unknown, another Company\'s or Platform\'s, or not one of the three loss case types (one answer)' })
   async paymentFinality(@RefundOwner() owner: VerifiedRefundOwner, @Param('id') id: string) {
     return this.reconciliation.paymentFinality(owner, id.toLowerCase());
+  }
+
+  // Core V2 R3-F2 B-0 (REPORT ONLY; the Owner's GO of 2026-11-29): the same Owner guard; the Company is the verified Owner's, never a parameter
+  @Get('option-b-impact')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: "R3-F2 B-0: what Option B (not in force) would conclude now for the Owner's losses that qualify for an automatic chargeback effect. Report only." })
+  @ApiQuery({ name: 'after', required: false, description: 'keyset cursor: the previous page\'s page.next (a dispute id)' })
+  @ApiQuery({ name: 'limit', required: false, description: `1 to ${OPTION_B_IMPACT_MAX_LIMIT} losses (default 10); at most one Payment read per distinct payment` })
+  @ApiQuery({ name: 'paymentId', required: false, description: 'only this payment\'s losses (a filter within the Owner\'s own Company, never a scope)' })
+  @ApiResponse({ status: 200, description: B0_FIELD })
+  @ApiResponse({ status: 400, description: 'invalid_reconciliation_request: a malformed cursor, limit or payment id' })
+  @ApiResponse(R401)
+  @ApiResponse(R403)
+  @ApiResponse({ status: 429, description: 'rate_limited: at most 20 reports per Owner per minute' })
+  @ApiResponse(R503)
+  async optionBImpact(@RefundOwner() owner: VerifiedRefundOwner, @Query('after') after?: string, @Query('limit') limit?: string, @Query('paymentId') paymentId?: string) {
+    return this.optionB.report(owner, { after: after?.toLowerCase(), limit, paymentId: paymentId?.toLowerCase() });
   }
 
   @Post('reconciliation-cases/:id/acknowledgement')

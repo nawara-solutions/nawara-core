@@ -1,10 +1,12 @@
 import { Module, type DynamicModule } from '@nestjs/common';
+import { RateLimitModule } from '@nawara/service-kit';
 import type { BillingConfig } from '../config/billing-config.js';
 import { HttpOwnerAuthority, OWNER_AUTHORITY, type OwnerAuthority } from '../platforms/owner-authority.client.js';
 import { RefundCommandIdempotency } from '../refunds/refund-idempotency.js';
 import { RefundOwnerGuard } from '../refunds/refund-owner.guard.js';
 import { LateSuccessService } from './late-success.service.js';
 import { HttpPaymentReconciliationClient, PAYMENT_RECONCILIATION_CLIENT, type PaymentReconciliationClient } from './payment-reconciliation-client.js';
+import { OptionBImpactReport } from './option-b-impact.service.js';
 import { ReconciliationCases } from './reconciliation-cases.js';
 import { ReconciliationController } from './reconciliation.controller.js';
 import { ReconciliationService, ReconciliationWorkerService } from './reconciliation.service.js';
@@ -21,10 +23,12 @@ export class ReconciliationModule {
     if (config.isProduction) return { module: ReconciliationModule };
     return {
       module: ReconciliationModule,
+      imports: [RateLimitModule],
       controllers: [ReconciliationController],
       providers: [
         ReconciliationCases, LateSuccessService, ReconciliationService, RefundCommandIdempotency, RefundOwnerGuard,
         RecoverySuspensionService, // Core V2 S0-C14 WP C (items 10, 11): the Owner's T3 suspension and its revocation
+        OptionBImpactReport, // Core V2 R3-F2 B-0: the Owner's report only (no worker or decision path injects it)
         ...(opts.worker === false ? [] : [ReconciliationWorkerService]),
         {
           provide: PAYMENT_RECONCILIATION_CLIENT,

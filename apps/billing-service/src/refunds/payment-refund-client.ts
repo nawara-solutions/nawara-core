@@ -146,6 +146,32 @@ export interface FailedAttemptFinality {
   refundAttemptId: string;
   finality: 'certified_final' | 'not_final' | 'unknown';
   finalityBasis: PaymentFinalityBasis | null;
+  /**
+   * Core V2 R3-F2 B-0 (REPORT ONLY; no decision reads it): Payment's statement of the consistent finality record's certificate. `not_stated`: an older
+   * Payment sent no field; `malformed`: an unusable value; `null`: Payment states there is none.
+   */
+  certificate: StatedCertificate | null | 'not_stated' | 'malformed';
+}
+/** Core V2 R3-F2 B-0: the certificate statuses Payment can send (PAY-08, additive). */
+export const PAYMENT_CERTIFICATE_STATUSES = ['in_force', 'revoked', 'expired', 'not_yet_valid', 'not_covering', 'unregistered'] as const;
+export type PaymentCertificateStatus = (typeof PAYMENT_CERTIFICATE_STATUSES)[number];
+export interface StatedCertificate { id: string; version: number; expiresAt: string | null; status: PaymentCertificateStatus }
+
+const CERTIFICATE_ID = /^[a-z][a-z0-9-]{2,63}$/;
+const ISO_INSTANT = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$/;
+/** Core V2 R3-F2 B-0: one entry's `certificate`, parsed strictly and never throwing (exactly the four fields; anything else is `malformed`). */
+export function parseStatedCertificate(raw: unknown): StatedCertificate | null | 'not_stated' | 'malformed' {
+  if (raw === undefined) return 'not_stated';
+  if (raw === null) return null;
+  if (typeof raw !== 'object' || Array.isArray(raw)) return 'malformed';
+  const c = raw as Record<string, unknown>;
+  if (Object.keys(c).sort().join(',') !== 'expiresAt,id,status,version') return 'malformed';
+  if (typeof c.id !== 'string' || !CERTIFICATE_ID.test(c.id) || typeof c.version !== 'number' || !Number.isInteger(c.version) || c.version < 1) return 'malformed';
+  // a real calendar instant: JavaScript would normalize 2099-02-30 to March 2, so the parsed date must round-trip to the same seconds
+  if (c.expiresAt !== null && (typeof c.expiresAt !== 'string' || !ISO_INSTANT.test(c.expiresAt) || Number.isNaN(Date.parse(c.expiresAt))
+    || new Date(c.expiresAt).toISOString().slice(0, 19) !== c.expiresAt.slice(0, 19))) return 'malformed';
+  if (!(PAYMENT_CERTIFICATE_STATUSES as readonly unknown[]).includes(c.status)) return 'malformed';
+  return { id: c.id, version: c.version, expiresAt: c.expiresAt as string | null, status: c.status as PaymentCertificateStatus };
 }
 /** One display read: Payment answered (entries), its PAY-08 has no failed-attempt list (older Payment), the list is malformed, or no such payment. */
 export type FailedAttemptFinalityRead = { kind: 'answered'; entries: FailedAttemptFinality[] } | { kind: 'finality_absent' } | { kind: 'malformed' }
@@ -378,8 +404,9 @@ export function parseFailedAttemptFinality(raw: unknown): FailedAttemptFinalityR
     const state = (FAILED_ATTEMPT_EVIDENCE_STATES as readonly unknown[]).includes(e.state) ? e.state : null;
     const consistent = state !== null && ((e.finality === 'certified_final' && basis === 'certified' && state === 'none')
       || (e.finality === 'not_final' && basis !== null && basis !== 'certified'));
-    entries.push(consistent ? { refundAttemptId: e.refundAttemptId, finality: e.finality as 'certified_final' | 'not_final', finalityBasis: basis }
-      : { refundAttemptId: e.refundAttemptId, finality: 'unknown', finalityBasis: null });
+    const certificate = parseStatedCertificate(e.certificate); // Core V2 R3-F2 B-0: report only (the display does not show it)
+    entries.push(consistent ? { refundAttemptId: e.refundAttemptId, finality: e.finality as 'certified_final' | 'not_final', finalityBasis: basis, certificate }
+      : { refundAttemptId: e.refundAttemptId, finality: 'unknown', finalityBasis: null, certificate });
   }
   return { kind: 'answered', entries };
 }

@@ -1664,6 +1664,13 @@ movement, from a fresh PAY-08 read (never stored), with `observedAt` and `termin
 inconsistent is `unknown`. Same Owner guard and Company check; Billing's existing service token; no new scope; no decision reads it; chargeback
 eligibility (Option A) unchanged. Design: `core-v2-d-r1-refund-finality.md` §4d.
 
+**R3-F2 B-0 certificate metadata and Option B impact report (dated note, 2026-11-29; the Owner's B-0 GO; report only).** PAY-08 (additive):
+each `failedAttemptEvidence` entry carries `certificate` (`null`, or `{ id, version, expiresAt, status }` from the database mirror in the same read;
+never the fingerprint; information only). BIL-33 (additive): `GET /billing/admin/option-b-impact`, the Owner's own Company only, bounded and
+rate-limited, states per qualifying loss Option B's hypothetical result (`would_wait` | `could_proceed` | `unknown`) from fresh Payment reads;
+unknown whenever evidence is missing, malformed, conflicting or unavailable. No decision reads either; Option A, every guard and every effect are
+unchanged; no new scope. Design: `core-v2-d-r1-refund-finality.md` §4e.
+
 **D-R1E Payment recovery authority (dated note, 2026-11-28; the Owner's urgent post-merge direction; DEVELOPMENT AND SIMULATION ONLY; AUTHORITY
 ONLY; pending the Owner's merge review).** Payment migration `0040`. No route, event, audit action, error code or financial rule changes.
 - Recovery of stored dispatch answers runs only as the separate `payment_refund_recovery` database role in a separate process (`npm run
