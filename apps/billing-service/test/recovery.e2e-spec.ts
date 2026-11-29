@@ -4357,7 +4357,14 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
         }
         // the case read and the list are unchanged (no new field) and make no Payment finality read
         const calls = finalityReads.calls.length;
-        const items = (await send(request(server()).get('/billing/admin/reconciliation-cases?limit=200'), 'owner-tok', null).expect(200)).body.items as Record<string, unknown>[];
+        // every page (ordered by id, at most 200 each): the shared Company may hold more than one page of cases
+        const items: Record<string, unknown>[] = [];
+        for (let after: string | undefined; ;) {
+          const page = (await send(request(server()).get(`/billing/admin/reconciliation-cases?limit=200${after ? `&after=${after}` : ''}`), 'owner-tok', null).expect(200)).body.items as Record<string, unknown>[];
+          items.push(...page);
+          if (page.length < 200) break;
+          after = page[page.length - 1]!.id as string;
+        }
         for (const c of loss) {
           const body = (await readCase(c.id).expect(200)).body as Record<string, unknown>;
           expect(items.find((i) => i.id === c.id)).toEqual(body);
