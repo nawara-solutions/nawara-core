@@ -260,11 +260,14 @@ describe('HttpPaymentRefundClient.refunds: refund evidence (Core V2 S0-C14 item 
     }
     const unknown = { refundAttemptId: ATTEMPT, finality: 'unknown', finalityBasis: null };
     for (const e of [{}, { finality: 'certified_final' }, { finality: 'certified_final', finalityBasis: 'no_finality_record' }, { finality: 'not_final', finalityBasis: 'certified' },
-      { finality: 'not_final' }, { finality: 'not_final', finalityBasis: 'made_up' }, { finality: 'final', finalityBasis: 'certified' }, { finality: true, finalityBasis: 'certified' }]) {
+      { finality: 'not_final' }, { finality: 'not_final', finalityBasis: 'made_up' }, { finality: 'final', finalityBasis: 'certified' }, { finality: true, finalityBasis: 'certified' },
+      // Codex r1 (#557): a certification contradicting the entry's own evidence state, or an entry without a valid state
+      ...['unmatched_fact', 'notification_pending', 'unknown', 'clean', undefined].map((st) => ({ state: st, finality: 'certified_final', finalityBasis: 'certified' })),
+      { state: undefined, finality: 'not_final', finalityBasis: 'evidence_unresolved' }]) {
       expect(parseFailedAttemptFinality([{ refundAttemptId: ATTEMPT, state: 'none', ...e }]), JSON.stringify(e)).toEqual({ kind: 'answered', entries: [unknown] });
     }
     for (const basis of ['attempt_not_failed', 'no_finality_record', 'finality_record_inconsistent', 'certificate_not_in_force', 'registry_not_final', 'evidence_unresolved', 'database_not_final']) {
-      expect(parseFailedAttemptFinality([{ refundAttemptId: ATTEMPT, finality: 'not_final', finalityBasis: basis }])).toEqual({ kind: 'answered', entries: [{ refundAttemptId: ATTEMPT, finality: 'not_final', finalityBasis: basis }] });
+      expect(parseFailedAttemptFinality([{ refundAttemptId: ATTEMPT, state: 'unmatched_fact', finality: 'not_final', finalityBasis: basis }])).toEqual({ kind: 'answered', entries: [{ refundAttemptId: ATTEMPT, finality: 'not_final', finalityBasis: basis }] });
     }
   });
 

@@ -4301,12 +4301,12 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
       });
 
       // ─── Core V2 R3-F2: the Owner-only finality DISPLAY (single-case read of the three loss case types; display only) ───
-      const finalityOf = (paymentId: string, entries: { refundAttemptId: string; finality: unknown; finalityBasis: unknown }[] | 'malformed' | 'absent' | 'down' | 'not_found') => {
+      const finalityOf = (paymentId: string, entries: { refundAttemptId: string; finality: unknown; finalityBasis: unknown; state?: unknown }[] | 'malformed' | 'absent' | 'down' | 'not_found') => {
         if (entries === 'down') return finalityReads.answers.set(paymentId, 'down');
         if (entries === 'absent') return finalityReads.answers.set(paymentId, parseFailedAttemptFinality(undefined));
         if (entries === 'not_found') return finalityReads.answers.set(paymentId, { kind: 'payment_not_found' });
         // through the client's real parser, from the JSON a Payment would send
-        return finalityReads.answers.set(paymentId, parseFailedAttemptFinality(entries === 'malformed' ? { not: 'an array' } : entries.map((e) => ({ ...e, state: 'none' }))));
+        return finalityReads.answers.set(paymentId, parseFailedAttemptFinality(entries === 'malformed' ? { not: 'an array' } : entries.map((e) => ({ state: 'none', ...e }))));
       };
       const lossCases = async (disputeId: string) => (await admin.query(`SELECT id, "caseType" FROM reconciliation_case WHERE "evidenceKey" = $1
         AND "caseType" IN ('chargeback_effect_waiting', 'chargeback_refund_exposure') ORDER BY "caseType"`, [disputeId])).rows as { id: string; caseType: string }[];
@@ -4342,7 +4342,8 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
           expect(await observe(c.id)).toMatchObject(shape('answered', [{ refundAttemptId: r.attemptId, finality: 'not_final', finalityBasis: 'certificate_not_in_force' }]));
           // inconsistent statements are never shown as certified
           for (const bad of [{ finality: 'certified_final', finalityBasis: 'no_finality_record' }, { finality: 'not_final', finalityBasis: 'certified' },
-            { finality: 'certified_final', finalityBasis: undefined }, { finality: 'final', finalityBasis: 'certified' }, { finality: undefined, finalityBasis: undefined }]) {
+            { finality: 'certified_final', finalityBasis: undefined }, { finality: 'final', finalityBasis: 'certified' }, { finality: undefined, finalityBasis: undefined },
+            { finality: 'certified_final', finalityBasis: 'certified', state: 'unmatched_fact' }, { finality: 'certified_final', finalityBasis: 'certified', state: 'notification_pending' }]) {
             finalityOf(p.paymentId, [{ refundAttemptId: r.attemptId, ...bad }]);
             expect(await observe(c.id), JSON.stringify(bad)).toMatchObject(shape('answered', [{ refundAttemptId: r.attemptId, finality: 'unknown', finalityBasis: null }]));
           }
@@ -4363,9 +4364,20 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
           for (const k of ['attempts', 'finality', 'finalityBasis', 'observedAt', 'terminalFinancialFact', 'paymentFinalityObservation']) expect(body).not.toHaveProperty(k);
         }
         expect(finalityReads.calls.length).toBe(calls);
-        // another case type: not_found (one answer), and Payment is asked nothing
-        const other = await one(`SELECT id FROM reconciliation_case WHERE "companyId" = $1 AND "caseType" NOT IN ('chargeback_refund_overlap', 'chargeback_effect_waiting', 'chargeback_refund_exposure') LIMIT 1`, [COMPANY]);
-        expect(other, 'the suite has another case type of this Company').toBeTruthy();
+        // another case type (a partial chargeback, review only): not_found (one answer), and Payment is asked nothing
+        const pp = await directPurchase();
+        const partialDispute = randomUUID();
+        const evId = randomUUID();
+        await t.bus.deliver({ id: evId, name: 'payment.dispute.lost', payload: {
+          disputeId: partialDispute, paymentId: pp.paymentId, paymentRequestId: randomUUID(), producer: 'billing-service', organizationId: null, purpose: 'direct_purchase', amount: pp.amount,
+          currency: 'TND', lostAt: new Date().toISOString(), chargeback: { factId: randomUUID(), amount: pp.amount - 100, currency: 'TND' }, liveMode: false,
+        }, headers: { eventId: evId, occurredAt: new Date().toISOString(), source: 'payment-service', version: 1 } } as never);
+        await losses().drainOnce();
+        await reconciliation().drainOnce();
+        await reconciliation().drainOnce();
+        const other = await one(`SELECT id FROM reconciliation_case WHERE "caseType" = 'partial_chargeback' AND "evidenceKey" = $1 AND "companyId" = $2`, [partialDispute, COMPANY]);
+        expect(other, 'a partial_chargeback case of this Company').toBeTruthy();
+        expect((await readCase(other.id).expect(200)).body.caseType).toBe('partial_chargeback');
         expect((await readFinality(other.id)).status).toBe(404);
         expect((await readFinality(randomUUID())).status).toBe(404);
         expect(finalityReads.calls.length).toBe(calls);

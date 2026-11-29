@@ -361,7 +361,8 @@ export function parseFailedAttemptEvidence(raw: unknown): FailedAttemptEvidence[
 /**
  * Core V2 R3-F2 (DISPLAY ONLY): PAY-08 `failedAttemptEvidence` parsed for its finality statements, never throwing. Absent list: `finality_absent`; a
  * non-array, a non-UUID or repeated attempt: `malformed`. Per entry, a missing, unknown or inconsistent finality (`certified_final` without the `certified`
- * basis, or `not_final` with it) is `unknown` with no basis: nothing uncertain is ever shown as certified.
+ * basis or with an evidence state other than `none`, `not_final` with the `certified` basis, or any entry without a valid state) is `unknown` with no
+ * basis: nothing uncertain is ever shown as certified.
  */
 export function parseFailedAttemptFinality(raw: unknown): FailedAttemptFinalityRead {
   if (raw === undefined) return { kind: 'finality_absent' };
@@ -372,7 +373,11 @@ export function parseFailedAttemptFinality(raw: unknown): FailedAttemptFinalityR
     if (!e || typeof e !== 'object' || typeof e.refundAttemptId !== 'string' || !UUID.test(e.refundAttemptId) || seen.has(e.refundAttemptId)) return { kind: 'malformed' };
     seen.add(e.refundAttemptId);
     const basis = (PAYMENT_FINALITY_BASES as readonly unknown[]).includes(e.finalityBasis) ? (e.finalityBasis as PaymentFinalityBasis) : null;
-    const consistent = (e.finality === 'certified_final' && basis === 'certified') || (e.finality === 'not_final' && basis !== null && basis !== 'certified');
+    // the entry's own evidence state must be one Payment can send, and a certification is consistent only with `none` (Payment's finalityOf certifies
+    // nothing else): a contradiction is `unknown`
+    const state = (FAILED_ATTEMPT_EVIDENCE_STATES as readonly unknown[]).includes(e.state) ? e.state : null;
+    const consistent = state !== null && ((e.finality === 'certified_final' && basis === 'certified' && state === 'none')
+      || (e.finality === 'not_final' && basis !== null && basis !== 'certified'));
     entries.push(consistent ? { refundAttemptId: e.refundAttemptId, finality: e.finality as 'certified_final' | 'not_final', finalityBasis: basis }
       : { refundAttemptId: e.refundAttemptId, finality: 'unknown', finalityBasis: null });
   }
