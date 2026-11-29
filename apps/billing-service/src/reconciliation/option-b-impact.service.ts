@@ -17,6 +17,9 @@ export const OPTION_B_IMPACT_MAX_LIMIT = 25;
 /** Reads per Owner and Company per minute (a constant, never configuration): the report makes up to `MAX_LIMIT` Payment reads per page. */
 export const OPTION_B_IMPACT_RATE_LIMIT = { limit: 20, windowSec: 60 } as const;
 export const OPTION_B_IMPACT_RATE_BUCKET = 'billing-option-b-impact';
+/** Qualifying-loss rows read per SQL statement, and at most per report (so at most 8 statements; Auth is asked once per distinct Platform). */
+const SCAN_CHUNK = 25;
+export const OPTION_B_IMPACT_SCAN_ROWS = 200;
 
 export type OptionBEffect = 'direct_chargeback_write_off' | 'recovery_obligation';
 export type OptionBResult = 'would_wait' | 'could_proceed' | 'unknown';
@@ -71,18 +74,35 @@ export class OptionBImpactReport {
       || (q.paymentId !== undefined && !UUID.test(q.paymentId))) throw invalid();
     await this.rateLimit.assert(OPTION_B_IMPACT_RATE_BUCKET, `${owner.companyId}:${owner.userId}`, OPTION_B_IMPACT_RATE_LIMIT);
     const observedAt = new Date(); // Billing's clock as the report starts: every Payment read below starts after it
-    const rows = await this.qualifyingLosses(owner.companyId, q.after ?? null, q.paymentId ?? null, limit);
-    // the Platform first (live, once per Platform): a loss the Owner may not see is skipped BEFORE Payment is asked anything about it
+    // the Platform first (live, once per Platform): a loss the Owner may not see is skipped BEFORE Payment is asked anything about it, and its id never
+    // leaves Billing (the cursor is the last VISIBLE loss). Hidden losses are skipped by scanning on, in chunks, at most SCAN_ROWS rows per report.
     const allowed = new Map<string, boolean>();
     const visible: LossRow[] = [];
-    for (const r of rows) {
-      const platformId = r.platforms && r.platforms.length === 1 ? r.platforms[0]! : null;
-      if (platformId !== null) {
-        if (!allowed.has(platformId)) allowed.set(platformId, await this.owners.platformAllowed(owner.bearer, platformId, AbortSignal.timeout(this.config.authTimeoutMs)));
-        if (!allowed.get(platformId)) continue;
+    let scanFrom = q.after ?? null;
+    let scanned = 0;
+    let exhausted = false;
+    while (visible.length < limit && scanned < OPTION_B_IMPACT_SCAN_ROWS) {
+      const rows = await this.qualifyingLosses(owner.companyId, scanFrom, q.paymentId ?? null, SCAN_CHUNK);
+      scanned += rows.length;
+      for (const r of rows) {
+        const platformId = r.platforms && r.platforms.length === 1 ? r.platforms[0]! : null;
+        if (platformId !== null) {
+          if (!allowed.has(platformId)) allowed.set(platformId, await this.owners.platformAllowed(owner.bearer, platformId, AbortSignal.timeout(this.config.authTimeoutMs)));
+          if (!allowed.get(platformId)) continue;
+        }
+        if (visible.length < limit) visible.push(r);
       }
-      visible.push(r);
+      if (rows.length < SCAN_CHUNK) {
+        exhausted = true;
+        break;
+      }
+      scanFrom = rows[rows.length - 1]!.disputeId;
     }
+    // more may follow: after the last returned loss (scanned-but-unreturned visible losses are read again by the next page; hidden ones are skipped
+    // again). No visible loss within the scan bound: no cursor, and the page says it stopped early (no id or count of what it skipped)
+    const more = !exhausted || visible.length === limit;
+    const next = more && visible.length > 0 ? visible[visible.length - 1]!.disputeId : null;
+    const truncated = more && visible.length === 0;
     // one fresh PAY-08 read per distinct payment that has a failed relay on a loss's movement (never more than the page's losses)
     const reads = new Map<string, FailedAttemptFinalityRead | 'unavailable'>();
     for (const r of visible) {
@@ -108,7 +128,7 @@ export class OptionBImpactReport {
         // complete: every loss of this page was assessed from an answer (no read failed); `unknown` items may still exist for other reasons
         complete: failedReads === 0,
       },
-      page: { limit, next: rows.length === limit ? rows[rows.length - 1]!.disputeId : null },
+      page: { limit, next, truncated },
       items,
     };
   }

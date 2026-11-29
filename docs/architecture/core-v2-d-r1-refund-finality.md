@@ -405,7 +405,8 @@ dispatch, recovery or allocation behaviour changes. No migration.
 - **Fail closed:** missing, malformed, conflicting (a certificate contradicting the basis, an expired or non-`in_force` certificate beside
   `certified_final`, an attempt Payment says is not failed) or unavailable evidence is `unknown`, never `could_proceed`. A failed Payment read is
   counted in `evaluation.paymentReads.failed` and the page is `complete: false`.
-- **Bounded:** keyset pages of 1 to 25 losses (one SQL statement), at most one PAY-08 read per distinct payment per page, the Platform verified live
+- **Bounded:** keyset pages of 1 to 25 losses (scanned 25 rows per SQL statement, at most 200 rows per report; the cursor is the last RETURNED loss,
+  never one the Owner cannot see; `truncated` when no visible loss lies within the bound), at most one PAY-08 read per distinct payment per page, the Platform verified live
   BEFORE Payment is asked about a loss, 20 reports per Owner per minute (a constant; 429). Nothing is stored or cached (`no-store`).
 - **Isolation:** no worker, guard, evidence reader or decision path imports the report (a source test); tests show its answers never change an
   effect and a foreign Owner sees no item, count or Payment read.

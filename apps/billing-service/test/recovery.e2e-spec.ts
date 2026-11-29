@@ -4604,6 +4604,11 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
         try {
           const hidden = await impact(`paymentId=${p.paymentId}&limit=25`);
           expect(hidden.items.find((i: { disputeId: string }) => i.disputeId === disputeId)).toBeUndefined();
+          // its id never leaves Billing, not even as a cursor (limit 1: the hidden loss would be the page's only row)
+          const one1 = await impact(`paymentId=${p.paymentId}&limit=1`);
+          expect(JSON.stringify(one1)).not.toContain(disputeId);
+          expect(JSON.stringify(hidden)).not.toContain(disputeId);
+          expect([one1.items, one1.page.next]).toEqual([[], null]);
           expect(hidden.evaluation.paymentReads.attempted).toBe(0);
           expect(finalityReads.calls.length).toBe(calls);
           // upstream now ALLOWS the foreign Owner that Platform: Billing's Company filter alone excludes this Company's losses
