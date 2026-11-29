@@ -32,7 +32,7 @@ export type OptionBReason =
 
 interface LossRow {
   disputeId: string; paymentId: string; amount: string; currency: string; lossRecordedAt: Date; effect: OptionBEffect; applied: boolean;
-  failed: string[]; waitingCaseId: string | null; platforms: string[] | null;
+  failed: string[]; waitingCaseId: string | null; platforms: (string | null)[] | null;
 }
 
 export interface AttemptAssessment {
@@ -91,12 +91,17 @@ export class OptionBImpactReport {
       offset = 0;
       scanned += rows.length;
       for (const r of rows) {
-        const platformId = r.platforms && r.platforms.length === 1 ? r.platforms[0]! : null;
-        if (platformId !== null) {
+        // EVERY Platform of the invoice's lines must be allowed (stricter than a case's single-Platform scope: an invoice spanning several Platforms is
+        // never treated as Platform-less here)
+        let seen = true;
+        for (const platformId of new Set((r.platforms ?? []).filter((x): x is string => typeof x === 'string'))) {
           if (!allowed.has(platformId)) allowed.set(platformId, await this.owners.platformAllowed(owner.bearer, platformId, AbortSignal.timeout(this.config.authTimeoutMs)));
-          if (!allowed.get(platformId)) continue;
+          if (!allowed.get(platformId)) {
+            seen = false;
+            break;
+          }
         }
-        if (visible.length < limit) visible.push(r);
+        if (seen && visible.length < limit) visible.push(r);
       }
       if (rows.length < SCAN_CHUNK) {
         exhausted = true;

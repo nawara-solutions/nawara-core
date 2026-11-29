@@ -9,9 +9,9 @@ const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')
 const OWNER = { userId: id(999_001), companyId: id(999_002), bearer: 'owner' };
 
 /** Core V2 R3-F2 B-0: the report's paging over Platform-hidden losses, against an in-memory qualifying-loss list (no database). */
-function harness(rows: { n: number; platform: 'seen' | 'hidden' }[]) {
+function harness(rows: { n: number; platform: 'seen' | 'hidden'; platforms?: (string | null)[] }[]) {
   const data = rows.map((r) => ({ disputeId: id(r.n), paymentId: id(r.n + 500_000), amount: '100', currency: 'TND', lossRecordedAt: new Date(), effect: 'direct_chargeback_write_off',
-    applied: true, failed: [] as string[], waitingCaseId: null, platforms: [r.platform] }));
+    applied: true, failed: [] as string[], waitingCaseId: null, platforms: r.platforms ?? [r.platform] }));
   const statements: unknown[][] = [];
   const db = { query: async (_sql: string, p: unknown[]) => {
     statements.push(p);
@@ -79,6 +79,15 @@ describe('R3-F2 B-0 Option B impact report paging', () => {
     const ok = await long.report.report(OWNER, { skip: '999700' });
     expect(ok.page).toEqual({ limit: 10, next: { after: null, skip: 999900 }, stoppedAtSkipLimit: false }); // a continuation it accepts
     await expect(long.report.report(OWNER, { skip: String(ok.page.next!.skip) })).resolves.toBeTruthy();
+  });
+
+  it('an invoice spanning several Platforms is shown only when EVERY one is allowed; a line without a Platform needs no check', async () => {
+    const h = harness([{ n: 1, platform: 'seen', platforms: ['seen', 'hidden'] }, { n: 2, platform: 'seen', platforms: ['seen', null] }, { n: 3, platform: 'seen', platforms: [null] },
+      { n: 4, platform: 'seen', platforms: ['hidden', null] }]);
+    const r = await h.report.report(OWNER, { limit: '10' });
+    expect(r.items.map((i) => i.disputeId)).toEqual([id(2), id(3)]);
+    expect(JSON.stringify(r)).not.toContain(id(1));
+    expect(JSON.stringify(r)).not.toContain(id(4));
   });
 
   it('refuses a malformed skip before reading anything', async () => {
