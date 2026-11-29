@@ -63,6 +63,24 @@ describe('R3-F2 B-0 Option B impact report paging', () => {
     expect((await pageAll(harness(Array.from({ length: 401 }, (_, k) => ({ n: k + 1, platform: 'hidden' as const }))), 5)).seen).toEqual([]);
   });
 
+  it('never returns a continuation it would refuse: past the skip bound it stops, says so and is not complete', async () => {
+    const h = harness(Array.from({ length: 30 }, (_, k) => ({ n: k + 1, platform: 'hidden' as const })));
+    const r = await h.report.report(OWNER, { skip: '999990' }); // the in-memory list is shorter than the offset: model a longer one
+    expect(r.page).toEqual({ limit: 10, next: null, stoppedAtSkipLimit: false }); // exhausted (nothing left after the offset): not a stop
+    const long = harness([]);
+    (long as unknown as { report: OptionBImpactReport }).report = new OptionBImpactReport(
+      { query: async () => ({ rows: Array.from({ length: 25 }, (_, k) => ({ disputeId: id(k + 1), paymentId: id(k + 1), amount: '1', currency: 'TND', lossRecordedAt: new Date(),
+        effect: 'direct_chargeback_write_off', applied: true, failed: [], waitingCaseId: null, platforms: ['hidden'] })) }) } as unknown as DbService,
+      { assert: async () => undefined } as unknown as RateLimitService, {} as PaymentRefundClient,
+      { platformAllowed: async () => false } as unknown as OwnerAuthority, { isProduction: false, authTimeoutMs: 1000 } as BillingConfig);
+    const s = await long.report.report(OWNER, { skip: '999900' });
+    expect(s.page).toEqual({ limit: 10, next: null, stoppedAtSkipLimit: true });
+    expect(s.evaluation.complete).toBe(false);
+    const ok = await long.report.report(OWNER, { skip: '999700' });
+    expect(ok.page).toEqual({ limit: 10, next: { after: null, skip: 999900 }, stoppedAtSkipLimit: false }); // a continuation it accepts
+    await expect(long.report.report(OWNER, { skip: String(ok.page.next!.skip) })).resolves.toBeTruthy();
+  });
+
   it('refuses a malformed skip before reading anything', async () => {
     for (const skip of ['-1', '1.5', 'x', '1000001', '']) {
       const h = harness([{ n: 1, platform: 'seen' }]);

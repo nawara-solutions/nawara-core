@@ -25,7 +25,7 @@ const F2_FIELD = '{ caseId, caseType, kind: current_observation, terminalFinanci
   + 'or overrides nothing.';
 // Core V2 R3-F2 B-0 (REPORT ONLY): the hypothetical Option B impact report
 const B0_FIELD = '{ kind: option_b_impact_report, reportOnly: true, policyInForce: option_a, terminalFinancialFact: false, source: payment_pay08, observedAt, '
-  + 'evaluation: { losses, paymentReads: { attempted, answered, failed }, complete }, page: { limit, next: { after, skip } or null (pass both back; never a loss the Owner cannot see) }, items: [{ disputeId, paymentId, amount, currency, '
+  + 'evaluation: { losses, paymentReads: { attempted, answered, failed }, complete }, page: { limit, next: { after, skip } or null (pass both back; never a loss the Owner cannot see), stoppedAtSkipLimit }, items: [{ disputeId, paymentId, amount, currency, '
   + 'lossRecordedAt, effect: { category (direct_chargeback_write_off | recovery_obligation), state (applied | not_applied), waitingCaseId }, assessmentKind '
   + '(prospective | retrospective), automaticAction: none, refundAttempts: [{ refundAttemptId, finality, finalityBasis, certificateStated, certificate '
   + '({ id, version, expiresAt, status } or null), assessment (not_final | certified_final | unknown), reason }], optionB: { result (would_wait | could_proceed | '

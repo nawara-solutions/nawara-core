@@ -108,7 +108,10 @@ export class OptionBImpactReport {
     // again). No visible loss within the scan bound: the same cursor and how many rows to skip past it, so the next page always progresses and
     // no hidden loss's id is ever returned (`skip` is a count only)
     const more = !exhausted || visible.length === limit;
-    const next = !more ? null : visible.length > 0 ? { after: visible[visible.length - 1]!.disputeId, skip: 0 } : { after: q.after ?? null, skip: skip + scanned };
+    const continuation = !more ? null : visible.length > 0 ? { after: visible[visible.length - 1]!.disputeId, skip: 0 } : { after: q.after ?? null, skip: skip + scanned };
+    // never a continuation this route would refuse: past the skip bound the report stops and says so (`complete: false`)
+    const stoppedAtSkipLimit = continuation !== null && continuation.skip > OPTION_B_IMPACT_MAX_SKIP;
+    const next = stoppedAtSkipLimit ? null : continuation;
     // one fresh PAY-08 read per distinct payment that has a failed relay on a loss's movement (never more than the page's losses)
     const reads = new Map<string, FailedAttemptFinalityRead | 'unavailable'>();
     for (const r of visible) {
@@ -132,9 +135,9 @@ export class OptionBImpactReport {
         losses: items.length,
         paymentReads: { attempted: reads.size, answered: reads.size - failedReads, failed: failedReads },
         // complete: every loss of this page was assessed from an answer (no read failed); `unknown` items may still exist for other reasons
-        complete: failedReads === 0,
+        complete: failedReads === 0 && !stoppedAtSkipLimit,
       },
-      page: { limit, next },
+      page: { limit, next, stoppedAtSkipLimit },
       items,
     };
   }
