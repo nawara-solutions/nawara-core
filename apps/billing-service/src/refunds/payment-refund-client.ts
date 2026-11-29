@@ -134,6 +134,22 @@ export interface FailedAttemptEvidence {
   refundAttemptId: string;
   state: FailedAttemptEvidenceState;
 }
+/**
+ * Core V2 R3-F2 (Billing Owner display; DISPLAY ONLY): Payment's point-in-time finality statement for one failed attempt, from PAY-08 `finality` and
+ * `finalityBasis`. NO Billing decision reads it: `refunds()` and every refund, relay and chargeback-effect judgement are unchanged and never see it.
+ * Anything absent, unknown or inconsistent is `unknown` (a `certified_final` is shown only with its `certified` basis).
+ */
+export const PAYMENT_FINALITY_BASES = ['attempt_not_failed', 'no_finality_record', 'finality_record_inconsistent', 'certificate_not_in_force',
+  'registry_not_final', 'evidence_unresolved', 'database_not_final', 'certified'] as const;
+export type PaymentFinalityBasis = (typeof PAYMENT_FINALITY_BASES)[number];
+export interface FailedAttemptFinality {
+  refundAttemptId: string;
+  finality: 'certified_final' | 'not_final' | 'unknown';
+  finalityBasis: PaymentFinalityBasis | null;
+}
+/** One display read: Payment answered (entries), its PAY-08 has no failed-attempt list (older Payment), the list is malformed, or no such payment. */
+export type FailedAttemptFinalityRead = { kind: 'answered'; entries: FailedAttemptFinality[] } | { kind: 'finality_absent' } | { kind: 'malformed' }
+  | { kind: 'payment_not_found' };
 
 /** Core V2 DO-74: the observing payment's own rows only: its attempt, its own conflict (observation) ids and their count. Nothing of the fact. */
 export interface ObservationConflict { refundAttemptId: string; conflictIds: string[]; observations: number }
@@ -158,6 +174,8 @@ export interface PaymentRefundClient {
   capture(paymentId: string, factId: string): Promise<CaptureReadOutcome>;
   /** Core V2 S0-C11 item 7c (PAY-16): the payment's settling capture; it names no fact: Payment derives it */
   settlingCapture(paymentId: string): Promise<SettlingCaptureOutcome>;
+  /** Core V2 R3-F2 (DISPLAY ONLY, the Owner's reconciliation read): PAY-08's finality statements; throws when Payment cannot answer. Never a decision input. */
+  failedAttemptFinality(paymentId: string): Promise<FailedAttemptFinalityRead>;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -242,6 +260,14 @@ export class HttpPaymentRefundClient implements PaymentRefundClient {
       return { kind: 'unknown', reason: 'malformed_settling_capture' };
     }
     return { kind: 'capture', capture: { paymentId, attemptId: b.attemptId, factId: b.factId, amount: b.amount, currency: b.currency, conflicted: b.conflicted } };
+  }
+
+  /** Core V2 R3-F2 (DISPLAY ONLY): a separate PAY-08 read, parsed only for finality; `refunds()` (every decision's input) is untouched. */
+  async failedAttemptFinality(paymentId: string): Promise<FailedAttemptFinalityRead> {
+    const r = await this.call('GET', `/payment/payments/${encodeURIComponent(paymentId)}/refunds`);
+    if (r.status === 404) return { kind: 'payment_not_found' };
+    if (r.status !== 200 || !r.body || typeof r.body !== 'object') throw new Error(`payment-service GET refunds failed (status ${r.status})`);
+    return parseFailedAttemptFinality((r.body as Record<string, unknown>).failedAttemptEvidence);
   }
 
   async refunds(paymentId: string): Promise<PaymentRefunds | null> {
@@ -330,4 +356,30 @@ export function parseFailedAttemptEvidence(raw: unknown): FailedAttemptEvidence[
     out.push({ refundAttemptId: e.refundAttemptId, state: e.state as FailedAttemptEvidenceState });
   }
   return out;
+}
+
+/**
+ * Core V2 R3-F2 (DISPLAY ONLY): PAY-08 `failedAttemptEvidence` parsed for its finality statements, never throwing. Absent list: `finality_absent`; a
+ * non-array, a non-UUID or repeated attempt: `malformed`. Per entry, a missing, unknown or inconsistent finality (`certified_final` without the `certified`
+ * basis or with an evidence state other than `none`, `not_final` with the `certified` basis, or any entry without a valid state) is `unknown` with no
+ * basis: nothing uncertain is ever shown as certified.
+ */
+export function parseFailedAttemptFinality(raw: unknown): FailedAttemptFinalityRead {
+  if (raw === undefined) return { kind: 'finality_absent' };
+  if (!Array.isArray(raw)) return { kind: 'malformed' };
+  const entries: FailedAttemptFinality[] = [];
+  const seen = new Set<string>();
+  for (const e of raw as Record<string, unknown>[]) {
+    if (!e || typeof e !== 'object' || typeof e.refundAttemptId !== 'string' || !UUID.test(e.refundAttemptId) || seen.has(e.refundAttemptId)) return { kind: 'malformed' };
+    seen.add(e.refundAttemptId);
+    const basis = (PAYMENT_FINALITY_BASES as readonly unknown[]).includes(e.finalityBasis) ? (e.finalityBasis as PaymentFinalityBasis) : null;
+    // the entry's own evidence state must be one Payment can send, and a certification is consistent only with `none` (Payment's finalityOf certifies
+    // nothing else): a contradiction is `unknown`
+    const state = (FAILED_ATTEMPT_EVIDENCE_STATES as readonly unknown[]).includes(e.state) ? e.state : null;
+    const consistent = state !== null && ((e.finality === 'certified_final' && basis === 'certified' && state === 'none')
+      || (e.finality === 'not_final' && basis !== null && basis !== 'certified'));
+    entries.push(consistent ? { refundAttemptId: e.refundAttemptId, finality: e.finality as 'certified_final' | 'not_final', finalityBasis: basis }
+      : { refundAttemptId: e.refundAttemptId, finality: 'unknown', finalityBasis: null });
+  }
+  return { kind: 'answered', entries };
 }

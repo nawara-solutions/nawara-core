@@ -365,6 +365,26 @@ eligibility is unchanged (NO-GO), and so are D-R1B, D-R1C and D-R1D/E.
 
   B or C each needs a separate Owner policy GO.
 
+### 4d. R3-F2: Billing Owner-only finality display (implemented, development and simulation only; display only)
+
+The Owner's direction of 2026-11-29. `GET /billing/admin/reconciliation-cases/:id/payment-finality`: a read beside BIL-33's case read, under the same
+controller-level `RefundOwnerGuard` and the same Company and Platform check (`ownedCase`), for the three loss case types (`chargeback_refund_overlap`,
+`chargeback_effect_waiting`, `chargeback_refund_exposure`); any other case is `not_found` and asks Payment nothing.
+
+- **Why a separate read:** the case read represents stored evidence, and R3-F1's certification requires it to read identically on every process
+  and in the list. A live observation (its `observedAt` differs on every read) is kept out of it, so no existing response changes.
+
+- **What it shows:** for each refund relay of the loss's captured movement that Billing mirrors `failed`, Payment's `finality` and `finalityBasis`.
+  The observation also carries `observedAt` (Billing's clock as the read starts), `status`, `kind: current_observation` and
+  `terminalFinancialFact: false`.
+- **Where it comes from:** a fresh PAY-08 read on every case read, through Billing's existing service-token client (`failedAttemptFinality`), never
+  stored or cached. The route stays `no-store`. No new scope; an Owner's bearer is never forwarded; Payment's producer access is unchanged.
+- **Fail closed:** Payment unavailable, an older Payment, a malformed list, a missing entry or an inconsistent statement (`certified_final` without
+  the `certified` basis) shows `unknown` with no basis.
+- **Not read by any decision:** `refunds()`, `judgeRefundEvidence`, the reconciliation and recovery workers and every effect guard are unchanged
+  and never call it. Tests show `certified_final` never releases a held effect and `not_final` never holds a clean one (Option A unchanged).
+- **Scope:** this read only; the case read and the list are unchanged and make no Payment read. A foreign Owner is refused before any Payment read.
+
 ## 5. Provider certification requirements (Q3)
 
 A `provider`-scope certificate is added only by a reviewed PR that the Owner merges, with:

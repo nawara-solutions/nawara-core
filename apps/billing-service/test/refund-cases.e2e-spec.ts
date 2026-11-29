@@ -64,6 +64,7 @@ const refundsAtPayment: PaymentRefundClient = {
   refunds: async () => ({ attempts: [], refusals: [], authorizations: [], unallocatedFacts: [] }),
   capture: async (paymentId, factId) => capturesAtPayment.items.get(`${paymentId}:${factId}`) ?? { kind: 'not_found' },
   settlingCapture: async () => ({ kind: 'unknown' as const, reason: 'not_used_in_this_suite' }), // Core V2 S0-C11 7c: no E-7 application here
+  failedAttemptFinality: async () => ({ kind: 'finality_absent' as const }), // Core V2 R3-F2: the Owner's display read only; not used in this suite
 };
 
 /** Core V2 S6e-D: Payment's losses read under test control (a page of verified losses, or Payment unavailable). */

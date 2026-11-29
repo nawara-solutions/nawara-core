@@ -16,6 +16,12 @@ const R503 = { status: 503, description: 'auth_timeout | auth_unavailable: nothi
 const F1_FIELD = 'chargeback_refund_overlap, chargeback_effect_waiting and chargeback_refund_exposure cases also state unreconciledFailedAttemptEvidence (boolean): '
   + 'true when failed-attempt refund evidence (an R3 marker) is recorded on the loss\'s captured movement and no approved evidence-resolution path has reconciled it. '
   + 'It asserts no further refund, double payment, liability or ownership, carries no fact, figure or provider reference, and changes no status, resolution or acknowledgement.';
+// Core V2 R3-F2 (DISPLAY ONLY): the single-case read's current Payment finality observation
+const F2_FIELD = '{ caseId, caseType, kind: current_observation, terminalFinancialFact: false, source: payment_pay08, observedAt, status (answered | unavailable | '
+  + 'finality_absent | malformed | payment_not_found | loss_unknown), attempts: [{ refundAttemptId, finality (certified_final | not_final | unknown), finalityBasis '
+  + '(Payment\'s bounded basis, or null) }] } for each refund relay of the loss\'s captured movement that Billing mirrors failed. Payment\'s point-in-time statement '
+  + 'from a fresh read, never stored or cached; a later read may differ. No refund, relay or chargeback-effect decision reads it, and it authorizes, releases '
+  + 'or overrides nothing.';
 const ownerContext = (owner: VerifiedRefundOwner) => requestTransitionContext({ type: 'user', id: owner.userId, userKind: 'owner' });
 const asBody = (body: unknown): Record<string, unknown> => (body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : {});
 
@@ -56,6 +62,19 @@ export class ReconciliationController {
   @ApiResponse({ status: 404, description: 'not_found: unknown, or another Company\'s or Platform\'s (one answer)' })
   async read(@RefundOwner() owner: VerifiedRefundOwner, @Param('id') id: string) {
     return this.reconciliation.read(owner, id.toLowerCase());
+  }
+
+  // Core V2 R3-F2 (DISPLAY ONLY; the Owner's direction of 2026-11-29): the same Owner guard and Company check as the case read
+  @Get('reconciliation-cases/:id/payment-finality')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: "R3-F2: Payment's CURRENT finality statement for the failed refund attempts of one of the Owner's loss cases (overlap, waiting, exposure). Display only." })
+  @ApiParam(ID)
+  @ApiResponse({ status: 200, description: F2_FIELD })
+  @ApiResponse(R401)
+  @ApiResponse(R403)
+  @ApiResponse({ status: 404, description: 'not_found: unknown, another Company\'s or Platform\'s, or not one of the three loss case types (one answer)' })
+  async paymentFinality(@RefundOwner() owner: VerifiedRefundOwner, @Param('id') id: string) {
+    return this.reconciliation.paymentFinality(owner, id.toLowerCase());
   }
 
   @Post('reconciliation-cases/:id/acknowledgement')

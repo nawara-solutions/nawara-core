@@ -939,6 +939,16 @@ describeWithEnv(
         for (const leak of [u.factId, r.txn]) expect(JSON.stringify(read.failedAttemptEvidence), leak).not.toContain(leak);
         const waiting = await waitingOf(disputeId);
         for (const leak of [u.factId, r.txn]) expect(JSON.stringify(waiting), leak).not.toContain(leak);
+        // Core V2 R3-F2 (Billing Owner display, additive): the Owner's payment-finality read, through BOTH Billing processes and the REAL Payment
+        const waitingId = (await one(billingAdmin, `SELECT id FROM reconciliation_case WHERE "caseType" = 'chargeback_effect_waiting' AND "evidenceKey" = $1`, [disputeId]))!.id as string;
+        for (const via of [B1, B2]) {
+          const f = await call(via, 'GET', owners.a.token, `/billing/admin/reconciliation-cases/${waitingId}/payment-finality`);
+          expect(f.status, JSON.stringify(f.json)).toBe(200);
+          expect(f.json).toMatchObject({ caseId: waitingId, caseType: 'chargeback_effect_waiting', kind: 'current_observation', terminalFinancialFact: false, source: 'payment_pay08',
+            status: 'answered', attempts: [{ refundAttemptId: r.attemptId, finality: 'not_final', finalityBasis: 'evidence_unresolved' }] });
+          for (const leak of [u.factId, r.txn]) expect(JSON.stringify(f.json), leak).not.toContain(leak);
+        }
+        expect((await call(B1, 'GET', owners.x.token, `/billing/admin/reconciliation-cases/${waitingId}/payment-finality`)).status).toBe(404); // another Company's Owner
         const payAfter = await paymentMoney(p.paymentId);
         expect({ allocations: payAfter.allocations, associations: payAfter.associations }).toEqual({ allocations: payBefore.allocations, associations: payBefore.associations });
         expect(payAfter.facts.filter((f: { kind: string }) => f.kind === 'refund')).toEqual([]); // the fact is still nobody's
