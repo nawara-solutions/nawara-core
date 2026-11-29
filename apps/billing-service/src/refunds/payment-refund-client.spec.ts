@@ -1,6 +1,6 @@
 import { createServer, type Server } from 'node:http';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { HttpPaymentRefundClient } from './payment-refund-client.js';
+import { HttpPaymentRefundClient, parseFailedAttemptFinality } from './payment-refund-client.js';
 
 const PAYMENT = '11111111-1111-4111-8111-111111111111';
 const ATTEMPT = '33333333-3333-4333-8333-333333333333';
@@ -235,6 +235,36 @@ describe('HttpPaymentRefundClient.refunds: refund evidence (Core V2 S0-C14 item 
     for (const body of [{ statusCode: 409, code: 'refund_in_progress', message: 'm', refusalDetail: 'prior_in_flight' }, { statusCode: 409, code: 'refund_in_progress', message: 'm' }]) {
       answer = { status: 409, body };
       expect(await client.relay(PAYMENT, 'k-r3f2', {} as never)).toEqual({ kind: 'refused', code: 'refund_in_progress' });
+    }
+  });
+
+  // Core V2 R3-F2 (Billing Owner display): a SEPARATE, display-only read; `refunds()` above (every decision's input) stays blind to finality
+  it('R3-F2 display: failedAttemptFinality reads PAY-08 on its own; only a consistent statement is kept, anything else is unknown; refunds() is unchanged', async () => {
+    const client = new HttpPaymentRefundClient({ baseUrl: url, serviceToken: 'billing-token', timeoutMs: 500 });
+    answer = { status: 200, body: { attempts: [], refusals: [], authorizations: [], unallocatedFacts: [], failedAttemptEvidence: [
+      { refundAttemptId: ATTEMPT, state: 'none', finality: 'certified_final', finalityBasis: 'certified' },
+      { refundAttemptId: ATTEMPT2, state: 'unmatched_fact', finality: 'not_final', finalityBasis: 'evidence_unresolved' }] } };
+    expect(await client.failedAttemptFinality(PAYMENT)).toEqual({ kind: 'answered', entries: [
+      { refundAttemptId: ATTEMPT, finality: 'certified_final', finalityBasis: 'certified' }, { refundAttemptId: ATTEMPT2, finality: 'not_final', finalityBasis: 'evidence_unresolved' }] });
+    expect((await client.refunds(PAYMENT))!.failedAttemptEvidence).toEqual([{ refundAttemptId: ATTEMPT, state: 'none' }, { refundAttemptId: ATTEMPT2, state: 'unmatched_fact' }]);
+    answer = { status: 404, body: { code: 'not_found' } };
+    expect(await client.failedAttemptFinality(PAYMENT)).toEqual({ kind: 'payment_not_found' });
+    answer = { status: 503, body: { code: 'unavailable' } };
+    await expect(client.failedAttemptFinality(PAYMENT)).rejects.toThrow('status 503');
+  });
+
+  it('R3-F2 display parser: absent, malformed and inconsistent statements are never certified', () => {
+    expect(parseFailedAttemptFinality(undefined)).toEqual({ kind: 'finality_absent' });
+    for (const bad of [{}, 'x', null, [null], [{ refundAttemptId: 'x' }], [{ refundAttemptId: ATTEMPT }, { refundAttemptId: ATTEMPT }]]) {
+      expect(parseFailedAttemptFinality(bad), JSON.stringify(bad)).toEqual({ kind: 'malformed' });
+    }
+    const unknown = { refundAttemptId: ATTEMPT, finality: 'unknown', finalityBasis: null };
+    for (const e of [{}, { finality: 'certified_final' }, { finality: 'certified_final', finalityBasis: 'no_finality_record' }, { finality: 'not_final', finalityBasis: 'certified' },
+      { finality: 'not_final' }, { finality: 'not_final', finalityBasis: 'made_up' }, { finality: 'final', finalityBasis: 'certified' }, { finality: true, finalityBasis: 'certified' }]) {
+      expect(parseFailedAttemptFinality([{ refundAttemptId: ATTEMPT, state: 'none', ...e }]), JSON.stringify(e)).toEqual({ kind: 'answered', entries: [unknown] });
+    }
+    for (const basis of ['attempt_not_failed', 'no_finality_record', 'finality_record_inconsistent', 'certificate_not_in_force', 'registry_not_final', 'evidence_unresolved', 'database_not_final']) {
+      expect(parseFailedAttemptFinality([{ refundAttemptId: ATTEMPT, finality: 'not_final', finalityBasis: basis }])).toEqual({ kind: 'answered', entries: [{ refundAttemptId: ATTEMPT, finality: 'not_final', finalityBasis: basis }] });
     }
   });
 

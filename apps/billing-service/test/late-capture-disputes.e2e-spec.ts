@@ -61,6 +61,7 @@ const refundsAtPayment: PaymentRefundClient = {
   capture: async (paymentId, factId) => ({ kind: 'capture' as const, capture: { factId, paymentId, amount: 5300, currency: 'TND', basis: 'late_capture' as const, paymentStatus: 'expired',
     conflicted: false, refundableOnItsOwn: true, attemptCaptures: 1, refund: 'none' as const } }),
   settlingCapture: async () => ({ kind: 'unknown' as const, reason: 'not_used_in_this_suite' }), // Core V2 S0-C11 7c: no E-7 application here
+  failedAttemptFinality: async () => ({ kind: 'finality_absent' as const }), // Core V2 R3-F2: the Owner's display read only; not used in this suite
 };
 
 /** Core V2 S6h-B: Payment's reconciliation read (PAY-12) under test control. */

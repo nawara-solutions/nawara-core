@@ -14,7 +14,7 @@ import type { VerifiedRefundOwner } from '../refunds/refund-owner.guard.js';
 import { LateSuccessService } from './late-success.service.js';
 import { trustedLossCompany } from './loss-scope.js';
 import { RefundEvidenceReader } from '../refunds/refund-evidence.js';
-import { PAYMENT_REFUND_CLIENT, type CaptureReadOutcome, type PaymentRefundClient } from '../refunds/payment-refund-client.js';
+import { PAYMENT_REFUND_CLIENT, type CaptureReadOutcome, type FailedAttemptFinalityRead, type PaymentRefundClient } from '../refunds/payment-refund-client.js';
 import { PAYMENT_RECONCILIATION_CLIENT, type PaymentItem, type PaymentItemKind, type PaymentReconciliationClient } from './payment-reconciliation-client.js';
 import { FinancialWorkerGate } from '../refunds/financial-safety.js';
 import {
@@ -808,6 +808,48 @@ export class ReconciliationService {
   async read(owner: VerifiedRefundOwner, id: string) {
     this.refuseInProduction();
     return representCase(await this.ownedCase(owner, id));
+  }
+
+  /**
+   * Core V2 R3-F2 (DISPLAY ONLY): Payment's CURRENT finality statement for one of the Owner's loss cases (the three R3-F1 types), as a separate
+   * read beside the case: the case record (stored evidence) and its BIL-33 representation are unchanged. The same Owner guard and Company check
+   * as `read` come first; any other case type is `not_found` (one answer) and asks Payment nothing.
+   */
+  async paymentFinality(owner: VerifiedRefundOwner, id: string) {
+    this.refuseInProduction();
+    const c = await this.ownedCase(owner, id);
+    if (!R3_F1_CASE_TYPES.includes(c.caseType)) throw notFound();
+    return { caseId: c.id, caseType: c.caseType, ...(await this.finalityObservation(c.evidenceKey)) };
+  }
+
+  /**
+   * Core V2 R3-F2 (the Owner's direction of 2026-11-29: Owner-only finality display; DISPLAY ONLY). For the case's loss, each refund relay of its
+   * captured movement that Billing mirrors `failed` (Billing's own ids, the same set an R3 attestation must clear), with Payment's point-in-time
+   * `finality` and `finalityBasis` from a FRESH PAY-08 read made now, through Billing's existing service-token client (no new scope; an Owner's bearer
+   * is never forwarded). Never stored, never cached (the route is no-store), and read by NO decision: refund, relay and chargeback-effect judgements
+   * (`RefundEvidenceReader`) never call it. A current observation, never a terminal financial fact (`terminalFinancialFact: false`): a later read may
+   * differ. Payment unavailable, an older Payment, a malformed list or a missing entry: `unknown`, never certified.
+   */
+  private async finalityObservation(disputeId: string) {
+    const loss = (await this.db.query<{ paymentId: string; failed: string[] }>(
+      `SELECT l."paymentId", billing_loss_movement_failed_relays(l."disputeId") AS failed FROM payment_dispute_loss l WHERE l."disputeId" = $1`, [disputeId])).rows[0];
+    const observedAt = new Date().toISOString(); // Billing's clock as the read starts
+    const base = { kind: 'current_observation' as const, terminalFinancialFact: false as const, source: 'payment_pay08' as const, observedAt };
+    const failed = loss?.failed ?? [];
+    const unknown = (ids: readonly string[]) => ids.map((refundAttemptId) => ({ refundAttemptId, finality: 'unknown' as const, finalityBasis: null }));
+    if (!loss) return { ...base, status: 'loss_unknown' as const, attempts: [] };
+    let read: FailedAttemptFinalityRead;
+    try {
+      read = await this.captures.failedAttemptFinality(loss.paymentId);
+    } catch {
+      return { ...base, status: 'unavailable' as const, attempts: unknown(failed) };
+    }
+    if (read.kind !== 'answered') return { ...base, status: read.kind, attempts: unknown(failed) };
+    const byId = new Map(read.entries.map((e) => [e.refundAttemptId, e]));
+    return { ...base, status: 'answered' as const, attempts: failed.map((refundAttemptId) => {
+      const e = byId.get(refundAttemptId);
+      return e ? { refundAttemptId, finality: e.finality, finalityBasis: e.finalityBasis } : { refundAttemptId, finality: 'unknown' as const, finalityBasis: null };
+    }) };
   }
 
   /** R6H-2: the Owner acknowledges a REVIEW-ONLY case (a bounded reason; the evidence stays); every other type is refused. */

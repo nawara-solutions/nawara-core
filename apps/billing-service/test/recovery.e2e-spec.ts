@@ -23,7 +23,8 @@ import { RefundEffectService } from '../src/refunds/refund-effect.service.js';
 import { DisputeLossService } from '../src/refunds/dispute-loss.service.js';
 import type { PaymentDisputeClient, PaymentDisputeLoss } from '../src/refunds/payment-dispute-client.js';
 import type { FraudEvidenceFiles, FraudHoldReceipts, GrantedFraudEvidence } from '../src/fraud-holds/fraud-hold-clients.js';
-import type { CaptureReadOutcome, PaymentRefundClient, PaymentRefunds } from '../src/refunds/payment-refund-client.js';
+import type { CaptureReadOutcome, FailedAttemptFinalityRead, PaymentRefundClient, PaymentRefunds } from '../src/refunds/payment-refund-client.js';
+import { parseFailedAttemptFinality } from '../src/refunds/payment-refund-client.js';
 import { RefundRelayReconciler } from '../src/refunds/refund-relay-reconciler.js';
 import { FinancialSafetyCheck } from '../src/refunds/financial-safety.js';
 import { RecoveryModule } from '../src/recovery/recovery.module.js';
@@ -80,6 +81,7 @@ let localFailedRelays: (paymentId: string) => Promise<string[]> = async () => []
 
 /** Core V2 S6d: Payment's refund port, authorizing every relayed attempt (the S6b/S6c Payment behaviour is certified in its own suites). */
 const relayAnswer = { unknown: false, bodies: [] as Record<string, unknown>[], status: null as null | string }; // Core V2 DO-73: `status` overrides Payment's answer (an Auth-refused attempt)
+const finalityReads = { answers: new Map<string, FailedAttemptFinalityRead | 'down'>(), calls: [] as string[] };
 const refundsAtPayment: PaymentRefundClient = {
   relay: async (_paymentId, _key, body) => {
     relayAnswer.bodies.push({ ...body, receiptSecret: undefined });
@@ -102,6 +104,13 @@ const refundsAtPayment: PaymentRefundClient = {
     return captureAt.answer ? captureAt.answer(paymentId, factId) : captureAsPayment(paymentId, factId);
   },
   settlingCapture: async () => ({ kind: 'unknown' as const, reason: 'not_used_in_this_suite' }), // Core V2 S0-C11 7c: no E-7 application here
+  // Core V2 R3-F2 (DISPLAY ONLY): Payment's finality statements per payment under test control; every call is counted (no decision may make one)
+  failedAttemptFinality: async (paymentId) => {
+    finalityReads.calls.push(paymentId);
+    const a = finalityReads.answers.get(paymentId);
+    if (a === 'down') throw new Error('payment unavailable');
+    return a ?? { kind: 'finality_absent' as const };
+  },
 };
 
 /** Core V2 S6h-B: Payment's reconciliation read (PAY-12) under test control: items per kind, or Payment unavailable. */
@@ -4289,6 +4298,133 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
         }
         expect(await platformAccess('foreign-owner-tok')).toBe(404);
         for (const c of loss) expect((await read(c.id, 'owner-tok').expect(200)).body.unreconciledFailedAttemptEvidence).toBe(true);
+      });
+
+      // ─── Core V2 R3-F2: the Owner-only finality DISPLAY (single-case read of the three loss case types; display only) ───
+      const finalityOf = (paymentId: string, entries: { refundAttemptId: string; finality: unknown; finalityBasis: unknown }[] | 'malformed' | 'absent' | 'down' | 'not_found') => {
+        if (entries === 'down') return finalityReads.answers.set(paymentId, 'down');
+        if (entries === 'absent') return finalityReads.answers.set(paymentId, parseFailedAttemptFinality(undefined));
+        if (entries === 'not_found') return finalityReads.answers.set(paymentId, { kind: 'payment_not_found' });
+        // through the client's real parser, from the JSON a Payment would send
+        return finalityReads.answers.set(paymentId, parseFailedAttemptFinality(entries === 'malformed' ? { not: 'an array' } : entries.map((e) => ({ ...e, state: 'none' }))));
+      };
+      const lossCases = async (disputeId: string) => (await admin.query(`SELECT id, "caseType" FROM reconciliation_case WHERE "evidenceKey" = $1
+        AND "caseType" IN ('chargeback_effect_waiting', 'chargeback_refund_exposure') ORDER BY "caseType"`, [disputeId])).rows as { id: string; caseType: string }[];
+      const readCase = (id: string, bearer = 'owner-tok') => send(request(server()).get(`/billing/admin/reconciliation-cases/${id}`), bearer, null);
+      const readFinality = (id: string, bearer = 'owner-tok') => send(request(server()).get(`/billing/admin/reconciliation-cases/${id}/payment-finality`), bearer, null);
+
+      it('R3-F2 display: the Owner\'s payment-finality read states Payment\'s CURRENT finality per failed relay, from a fresh read each time; unknown when absent, malformed, down or missing; the case read is unchanged', async () => {
+        const p = await directPurchase();
+        const r = await failedRelay(p.paymentId);
+        evidenceAt(p.paymentId, r.attemptId, 'unmatched_fact');
+        const disputeId = await loseAny(p.paymentId, p.amount);
+        await reconciliation().drainOnce();
+        await reconciliation().drainOnce();
+        const loss = await lossCases(disputeId);
+        expect(loss.map((c) => c.caseType)).toEqual(['chargeback_effect_waiting', 'chargeback_refund_exposure']);
+        const observe = async (id: string) => {
+          const before = Date.now();
+          const o = (await readFinality(id).expect(200)).body;
+          expect(o).toMatchObject({ caseId: id });
+          expect(new Date(o.observedAt).getTime()).toBeGreaterThanOrEqual(before - 1_000); // Billing's clock, as this read started
+          return o;
+        };
+        const shape = (status: string, attempts: unknown[]) => ({ kind: 'current_observation', terminalFinancialFact: false, source: 'payment_pay08', status, attempts });
+        for (const c of loss) {
+          // an older Payment (no list): unknown, never certified
+          finalityOf(p.paymentId, 'absent');
+          expect(await observe(c.id)).toMatchObject(shape('finality_absent', [{ refundAttemptId: r.attemptId, finality: 'unknown', finalityBasis: null }]));
+          // certified now
+          finalityOf(p.paymentId, [{ refundAttemptId: r.attemptId, finality: 'certified_final', finalityBasis: 'certified' }]);
+          expect(await observe(c.id)).toMatchObject(shape('answered', [{ refundAttemptId: r.attemptId, finality: 'certified_final', finalityBasis: 'certified' }]));
+          // revoked meanwhile: the next read says so (nothing was cached)
+          finalityOf(p.paymentId, [{ refundAttemptId: r.attemptId, finality: 'not_final', finalityBasis: 'certificate_not_in_force' }]);
+          expect(await observe(c.id)).toMatchObject(shape('answered', [{ refundAttemptId: r.attemptId, finality: 'not_final', finalityBasis: 'certificate_not_in_force' }]));
+          // inconsistent statements are never shown as certified
+          for (const bad of [{ finality: 'certified_final', finalityBasis: 'no_finality_record' }, { finality: 'not_final', finalityBasis: 'certified' },
+            { finality: 'certified_final', finalityBasis: undefined }, { finality: 'final', finalityBasis: 'certified' }, { finality: undefined, finalityBasis: undefined }]) {
+            finalityOf(p.paymentId, [{ refundAttemptId: r.attemptId, ...bad }]);
+            expect(await observe(c.id), JSON.stringify(bad)).toMatchObject(shape('answered', [{ refundAttemptId: r.attemptId, finality: 'unknown', finalityBasis: null }]));
+          }
+          // Payment's list omits this relay (another attempt only): unknown
+          finalityOf(p.paymentId, [{ refundAttemptId: randomUUID(), finality: 'certified_final', finalityBasis: 'certified' }]);
+          expect(await observe(c.id)).toMatchObject(shape('answered', [{ refundAttemptId: r.attemptId, finality: 'unknown', finalityBasis: null }]));
+          for (const [answer, status] of [['malformed', 'malformed'], ['down', 'unavailable'], ['not_found', 'payment_not_found']] as const) {
+            finalityOf(p.paymentId, answer);
+            expect(await observe(c.id)).toMatchObject(shape(status, [{ refundAttemptId: r.attemptId, finality: 'unknown', finalityBasis: null }]));
+          }
+        }
+        // the case read and the list are unchanged (no new field) and make no Payment finality read
+        const calls = finalityReads.calls.length;
+        const items = (await send(request(server()).get('/billing/admin/reconciliation-cases?limit=200'), 'owner-tok', null).expect(200)).body.items as Record<string, unknown>[];
+        for (const c of loss) {
+          const body = (await readCase(c.id).expect(200)).body as Record<string, unknown>;
+          expect(items.find((i) => i.id === c.id)).toEqual(body);
+          for (const k of ['attempts', 'finality', 'finalityBasis', 'observedAt', 'terminalFinancialFact', 'paymentFinalityObservation']) expect(body).not.toHaveProperty(k);
+        }
+        expect(finalityReads.calls.length).toBe(calls);
+        // another case type: not_found (one answer), and Payment is asked nothing
+        const other = await one(`SELECT id FROM reconciliation_case WHERE "companyId" = $1 AND "caseType" NOT IN ('chargeback_refund_overlap', 'chargeback_effect_waiting', 'chargeback_refund_exposure') LIMIT 1`, [COMPANY]);
+        expect(other, 'the suite has another case type of this Company').toBeTruthy();
+        expect((await readFinality(other.id)).status).toBe(404);
+        expect((await readFinality(randomUUID())).status).toBe(404);
+        expect(finalityReads.calls.length).toBe(calls);
+        finalityReads.answers.delete(p.paymentId);
+      });
+
+      it('R3-F2 display isolation: a foreign Owner is refused before any Payment read; the display answers only for the Owner\'s own Company\'s case', async () => {
+        const p = await directPurchase();
+        const r = await failedRelay(p.paymentId);
+        evidenceAt(p.paymentId, r.attemptId, 'unmatched_fact');
+        const disputeId = await loseAny(p.paymentId, p.amount);
+        await reconciliation().drainOnce();
+        finalityOf(p.paymentId, [{ refundAttemptId: r.attemptId, finality: 'certified_final', finalityBasis: 'certified' }]);
+        const [c] = await lossCases(disputeId);
+        const calls = finalityReads.calls.length;
+        auth.platforms.set(PLATFORM, OTHER_COMPANY); // LABELLED TEST-ONLY MECHANISM (as R3-F1): upstream allows the foreign Owner; only Billing's check stands
+        try {
+          const foreign = await readFinality(c!.id, 'foreign-owner-tok');
+          expect(foreign.status).toBe(404);
+          expect(JSON.stringify(foreign.body)).not.toContain('finality');
+        } finally {
+          auth.platforms.set(PLATFORM, COMPANY);
+        }
+        expect(finalityReads.calls.length, 'no Payment finality read for a refused read').toBe(calls);
+        expect((await readFinality(c!.id).expect(200)).body.attempts).toEqual([{ refundAttemptId: r.attemptId, finality: 'certified_final', finalityBasis: 'certified' }]);
+        expect(finalityReads.calls).toEqual([...finalityReads.calls.slice(0, calls), p.paymentId]); // asked about the case's own payment only
+        finalityReads.answers.delete(p.paymentId);
+      });
+
+      it('R3-F2 negative controls: no decision reads finality: certified_final never releases a held effect, not_final never holds a clean one (Option A unchanged)', async () => {
+        const calls = finalityReads.calls.length;
+        // held: credible evidence after the failure, while Payment states certified_final
+        const p = await directPurchase();
+        const r = await failedRelay(p.paymentId);
+        evidenceAt(p.paymentId, r.attemptId, 'unmatched_fact');
+        finalityOf(p.paymentId, [{ refundAttemptId: r.attemptId, finality: 'certified_final', finalityBasis: 'certified' }]);
+        const held = await loseAny(p.paymentId, p.amount);
+        await reconciliation().drainOnce();
+        await reconciliation().drainOnce();
+        expect((await moneyOf(p.paymentId, held)).losses).toEqual([]);
+        expect(await waitingCase(held)).toMatchObject({ detail: 'refund_evidence_after_failure', kind: null });
+        // clean: `none` after the failure while Payment states not_final: the write-off proceeds exactly as today (Option A, proceed-and-detect)
+        const q = await directPurchase();
+        const rq = await failedRelay(q.paymentId);
+        evidenceAt(q.paymentId, rq.attemptId, 'none');
+        finalityOf(q.paymentId, [{ refundAttemptId: rq.attemptId, finality: 'not_final', finalityBasis: 'no_finality_record' }]);
+        const clean = await loseAny(q.paymentId, q.amount);
+        await reconciliation().drainOnce();
+        await reconciliation().drainOnce();
+        expect((await moneyOf(q.paymentId, clean)).losses.map((l: { kind: string }) => l.kind)).toEqual(['direct_chargeback_write_off']);
+        // assisted: the obligation opens on a clean read whatever finality Payment states
+        const a = await assistedPaid();
+        const ra = await failedRelay(a.paymentId);
+        evidenceAt(a.paymentId, ra.attemptId, 'none');
+        finalityOf(a.paymentId, [{ refundAttemptId: ra.attemptId, finality: 'not_final', finalityBasis: 'certificate_not_in_force' }]);
+        const da = await lose(a.paymentId, a.amount);
+        expect(await recovery().visit(da)).toBe('opened');
+        expect(finalityReads.calls.length, 'the workers, the evidence reader and recovery never read finality').toBe(calls);
+        for (const id of [p.paymentId, q.paymentId, a.paymentId]) finalityReads.answers.delete(id);
       });
     });
   });

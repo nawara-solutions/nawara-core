@@ -1658,6 +1658,12 @@ SIMULATION ONLY; CONTRACT ONLY; pending the Owner's merge review).** Payment mig
 - **Compatibility:** older Billing ignores the fields (pinned by a Billing client test).
 - **Status:** R3-F2 stays OPEN (policy A/B/C).
 
+**R3-F2 Billing Owner-only finality display (dated note, 2026-11-29; the Owner's direction after #555; display only).** A new Owner read beside BIL-33,
+`GET /billing/admin/reconciliation-cases/:id/payment-finality`, for the three loss case types (the case read itself is unchanged): Payment's current `finality` and `finalityBasis` for each failed relay of the loss's
+movement, from a fresh PAY-08 read (never stored), with `observedAt` and `terminalFinancialFact: false`. Anything absent, malformed, unavailable or
+inconsistent is `unknown`. Same Owner guard and Company check; Billing's existing service token; no new scope; no decision reads it; chargeback
+eligibility (Option A) unchanged. Design: `core-v2-d-r1-refund-finality.md` §4d.
+
 **D-R1E Payment recovery authority (dated note, 2026-11-28; the Owner's urgent post-merge direction; DEVELOPMENT AND SIMULATION ONLY; AUTHORITY
 ONLY; pending the Owner's merge review).** Payment migration `0040`. No route, event, audit action, error code or financial rule changes.
 - Recovery of stored dispatch answers runs only as the separate `payment_refund_recovery` database role in a separate process (`npm run

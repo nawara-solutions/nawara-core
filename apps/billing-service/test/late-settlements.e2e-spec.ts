@@ -57,6 +57,7 @@ const refundsAtPayment: PaymentRefundClient = {
     captureReads.push([paymentId, factId]);
     return captureAt.answer ? captureAt.answer(paymentId, factId) : { kind: 'not_found' as const }; // Core V2 R6H-5: no capture-specific case by default
   },
+  failedAttemptFinality: async () => ({ kind: 'finality_absent' as const }), // Core V2 R3-F2: the Owner's display read only; not used in this suite
   // Core V2 S0-C11 7c (PAY-16): Payment's settling capture of an E-7 payment, under test control; every read is kept
   settlingCapture: async (paymentId) => {
     settlingAt.calls.push(paymentId);
