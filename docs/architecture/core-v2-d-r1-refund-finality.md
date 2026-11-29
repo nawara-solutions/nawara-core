@@ -396,20 +396,27 @@ dispatch, recovery or allocation behaviour changes. No migration.
   `expired`, `not_yet_valid`, `not_covering` or `unregistered` (the record names an identity the mirror lacks); `in_force` agrees with the
   in-force check or nothing is stated, and `certified_final` additionally requires it. Never the fingerprint, content or approval reference; never
   an authorization; no decision reads it. An older Billing ignores the field.
-- **Billing report:** `GET /billing/admin/option-b-impact?after=&limit=&paymentId=` under the same `RefundOwnerGuard`. For the verified Owner's
+- **Billing report:** `GET /billing/admin/option-b-impact?after=&skip=&limit=&paymentId=` under the same `RefundOwnerGuard`. For the verified Owner's
   Company (the invoice's Company seller, never a parameter), each verified loss qualifying for one of the two effects Option B would hold
   (`direct_chargeback_write_off`; the assisted first full loss's `recovery_obligation`): the effect's state (`applied` = retrospective risk
   observation, never a reversal candidate; `not_applied` = prospective, with its waiting case), each failed relay of the movement with Payment's
   current `finality`, `finalityBasis` and certificate, and Option B's hypothetical result `would_wait` | `could_proceed` | `unknown` with a reason.
-  Only Option B's added condition is assessed; Option A's gates are not re-evaluated.
+  Only Option B's added condition is assessed; Option A's gates are not re-evaluated. A not-applied loss qualifies exactly as its worker would
+  decide it: for the recovery obligation, any completed refund case of the loss's payment request (on any capture) excludes it, as the recovery
+  worker makes it a `refund_completed` review (R6F-4; a test with two captures of one request).
 - **Fail closed:** missing, malformed, conflicting (a certificate contradicting the basis, an expired or non-`in_force` certificate beside
   `certified_final`, an attempt Payment says is not failed) or unavailable evidence is `unknown`, never `could_proceed`. A failed Payment read is
   counted in `evaluation.paymentReads.failed` and the page is `complete: false`.
 - **Bounded:** keyset pages of 1 to 25 losses (scanned 25 rows per SQL statement, at most 200 rows per report). `page.next` is `{ after, skip }`:
   `after` is the last RETURNED loss, never one the Owner cannot see; `skip` counts rows a page scanned past without a visible loss, so paging
-  always progresses (a count only: it can reveal that Platform-hidden losses of the Owner's own Company exist, never which). At most one PAY-08
+  always progresses (a count only; see the residual risk below). At most one PAY-08
   read per distinct payment per page, EVERY Platform of the loss's invoice lines verified live
   BEFORE Payment is asked about a loss, 20 reports per Owner per minute (a constant; 429). Nothing is stored or cached (`no-store`).
+- **Residual risk (privacy, accepted Low, recorded 2026-11-29):** `page.next.skip` is a plain count. An Owner who pages can learn that
+  qualifying losses of THEIR OWN Company exist on invoices with a Platform they are not allowed to see, and how many lie between two visible ones. It never reveals
+  which (no dispute, payment, amount, Platform id or Payment read), and nothing of another Company: the Company is the verified Owner's, its
+  rows are filtered in SQL before any count, and a foreign Owner's report is empty. Removing the signal needs an opaque, server-signed cursor
+  (a Billing signing key and its rotation), which is NOT part of this change and needs its own Owner decision.
 - **Isolation:** no worker, guard, evidence reader or decision path imports the report (a source test); tests show its answers never change an
   effect and a foreign Owner sees no item, count or Payment read.
 
