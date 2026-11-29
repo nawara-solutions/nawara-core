@@ -131,11 +131,23 @@ export class RefundFinalityService {
    *   certified                   every check passed: `certified_final`
    * A later read may differ (a revocation flips it): the value is a point-in-time statement, never a guarantee.
    */
-  async finalityOf(q: Queryable, attemptId: string): Promise<{ state: FailedAttemptEvidenceState; finality: 'certified_final' | 'not_final'; finalityBasis: FinalityBasis }> {
+  async finalityOf(q: Queryable, attemptId: string): Promise<{ state: FailedAttemptEvidenceState; finality: 'certified_final' | 'not_final'; finalityBasis: FinalityBasis;
+    certificate: FinalityCertificate | null }> {
     const at = await this.context(q);
     const { rows } = await q.query<{ status: string; provider: string; providerRefundId: string | null; hasRecord: boolean; consistent: boolean | null;
-      inForce: boolean | null; factEvidence: boolean; mayStillPay: boolean; record: RefundFailureFinalityRecord | null }>(
+      inForce: boolean | null; factEvidence: boolean; mayStillPay: boolean; record: RefundFailureFinalityRecord | null;
+      certificateId: string | null; certificateVersion: number | null; mirrored: boolean; expiresAt: Date | null; certificateStatus: FinalityCertificateStatus | null }>(
       `SELECT a.status, a.provider, a."providerRefundId",
+              -- Core V2 R3-F2 B-0 (information only): the certificate the finality record names, its expiry and status from the database mirror at the
+              -- same instant and under the same lock as "inForce" (never the fingerprint; never a decision input)
+              n."certificateId", n."certificateVersion", c.id IS NOT NULL AS mirrored, c."expiresAt",
+              CASE WHEN n."refundAttemptId" IS NULL THEN NULL
+                   WHEN c.id IS NULL THEN 'unregistered'
+                   WHEN EXISTS (SELECT 1 FROM refund_capability_revocation v WHERE v."certificateId" = c.id AND v."certificateVersion" = c.version) THEN 'revoked'
+                   WHEN c."expiresAt" IS NOT NULL AND $2 >= c."expiresAt" THEN 'expired'
+                   WHEN $2 < c."issuedAt" THEN 'not_yet_valid'
+                   WHEN NOT (n.observation = ANY (c."failureObservations")) THEN 'not_covering'
+                   ELSE 'in_force' END AS "certificateStatus",
               n."refundAttemptId" IS NOT NULL AS "hasRecord",
               (n.provider = a.provider AND n."failureCode" IS NOT DISTINCT FROM a."failureCode") AS consistent,
               refund_capability_certificate_in_force(n."certificateId", n."certificateVersion", n."certificateFingerprint", a.provider, n.observation, $2) AS "inForce",
@@ -145,11 +157,21 @@ export class RefundFinalityService {
               CASE WHEN n."refundAttemptId" IS NULL THEN NULL ELSE jsonb_build_object('certificateId', n."certificateId", 'certificateVersion', n."certificateVersion",
                 'fingerprint', n."certificateFingerprint", 'observation', n.observation, 'failureCode', n."failureCode") END AS record
          FROM refund_attempt a LEFT JOIN refund_attempt_failure_finality n ON n."refundAttemptId" = a.id
+              LEFT JOIN refund_capability_certificate c ON c.id = n."certificateId" AND c.version = n."certificateVersion"
+                AND c.fingerprint = n."certificateFingerprint" AND c."providerId" = a.provider
         WHERE a.id = $1`, [attemptId, at.now]);
     const r = rows[0];
     // the evidence state is computed ONCE and is both the entry's `state` and the evidence check below: the two can never disagree
     const state: FailedAttemptEvidenceState = r ? await this.evidenceAfterFailure(q, { id: attemptId, provider: r.provider, providerRefundId: r.providerRefundId }) : 'unknown';
-    const notFinal = (finalityBasis: FinalityBasis) => ({ state, finality: 'not_final' as const, finalityBasis });
+    // Core V2 R3-F2 B-0: the certificate is stated only for a failed attempt whose finality record is consistent with it; the status agrees with "inForce"
+    // (the same mirror, instant and lock) or nothing is stated. Never fabricated: no record, no certificate.
+    const statedCertificate = (): FinalityCertificate | null => {
+      if (!r || r.status !== 'failed' || !r.hasRecord || r.consistent !== true || r.certificateId === null || r.certificateVersion === null || r.certificateStatus === null) return null;
+      if ((r.certificateStatus === 'in_force') !== (r.inForce === true)) return null;
+      return { id: r.certificateId, version: r.certificateVersion, expiresAt: r.expiresAt ? r.expiresAt.toISOString() : null, status: r.certificateStatus };
+    };
+    const certificate = statedCertificate();
+    const notFinal = (finalityBasis: FinalityBasis) => ({ state, finality: 'not_final' as const, finalityBasis, certificate });
     if (!r || r.status !== 'failed') return notFinal('attempt_not_failed');
     if (!r.hasRecord) return notFinal('no_finality_record');
     if (r.consistent !== true) return notFinal('finality_record_inconsistent');
@@ -158,7 +180,8 @@ export class RefundFinalityService {
     if (r.factEvidence) return notFinal('evidence_unresolved');
     if (state !== 'none') return notFinal('evidence_unresolved');
     if (r.mayStillPay) return notFinal('database_not_final');
-    return { state, finality: 'certified_final', finalityBasis: 'certified' };
+    if (certificate?.status !== 'in_force') return notFinal('certificate_not_in_force'); // unreachable while the two agree; fail closed if not
+    return { state, finality: 'certified_final', finalityBasis: 'certified', certificate };
   }
 
   /** Every attempt of the payment or the capture that may still pay (neither layer alone can clear one). */
@@ -264,6 +287,17 @@ export type FinalityBasis = 'certified' | 'no_finality_record' | 'finality_recor
   | 'evidence_unresolved' | 'database_not_final' | 'attempt_not_failed';
 export const FINALITY_BASES: readonly FinalityBasis[] = ['certified', 'no_finality_record', 'finality_record_inconsistent', 'certificate_not_in_force',
   'registry_not_final', 'evidence_unresolved', 'database_not_final', 'attempt_not_failed'];
+
+/**
+ * Core V2 R3-F2 B-0 (PAY-08, additive, information only): the certificate a failed attempt's CONSISTENT finality record was recorded under, as the
+ * database mirror states it at read time. Never the fingerprint or content; never an authorization; read by no decision of Payment or Billing.
+ *   in_force       the mirror holds it in force now for that observation (agrees with `certificate_not_in_force` not being the basis)
+ *   revoked / expired / not_yet_valid / not_covering   not in force now (the finality is then `not_final`)
+ *   unregistered   the record names a certificate the mirror does not hold with that identity
+ */
+export type FinalityCertificateStatus = 'in_force' | 'revoked' | 'expired' | 'not_yet_valid' | 'not_covering' | 'unregistered';
+export const FINALITY_CERTIFICATE_STATUSES: readonly FinalityCertificateStatus[] = ['in_force', 'revoked', 'expired', 'not_yet_valid', 'not_covering', 'unregistered'];
+export interface FinalityCertificate { id: string; version: number; expiresAt: string | null; status: FinalityCertificateStatus }
 
 /** Core V2 D-R1C (0038): the six causes of a refused dispatch. */
 export type DispatchBlockingCause = 'prior_may_still_pay' | 'last_capture_may_still_pay' | 'prior_registry_not_final' | 'last_capture_registry_not_final'

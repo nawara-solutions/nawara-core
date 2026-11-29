@@ -48,6 +48,8 @@ class FakePaymentClient implements PaymentClient {
   }
 }
 
+/** Core V2 R3-F2 B-0: Payment's statement of one named capture (a further capture of a PAID request); any other fact keeps the default late capture. */
+const captureAtPayment = new Map<string, Awaited<ReturnType<PaymentRefundClient['capture']>>>();
 /** Payment's refund port, authorizing every relayed attempt; each relayed body is kept (BIL-23 H: the attempt names its capture). */
 const relayed: Array<Record<string, unknown>> = [];
 const refundsAtPayment: PaymentRefundClient = {
@@ -58,7 +60,7 @@ const refundsAtPayment: PaymentRefundClient = {
   refunds: async () => ({ attempts: [], refusals: [], authorizations: [], unallocatedFacts: [] }),
   // R6H-5: Payment's evidence of a late capture, refundable on its own (the capture-specific route must still refuse it, S0-C8)
   // the capture as Payment states it: these fixtures' late captures are of the channel invoice's total (5300; the Organization's fee is not captured)
-  capture: async (paymentId, factId) => ({ kind: 'capture' as const, capture: { factId, paymentId, amount: 5300, currency: 'TND', basis: 'late_capture' as const, paymentStatus: 'expired',
+  capture: async (paymentId, factId) => captureAtPayment.get(factId) ?? ({ kind: 'capture' as const, capture: { factId, paymentId, amount: 5300, currency: 'TND', basis: 'late_capture' as const, paymentStatus: 'expired',
     conflicted: false, refundableOnItsOwn: true, attemptCaptures: 1, refund: 'none' as const } }),
   settlingCapture: async () => ({ kind: 'unknown' as const, reason: 'not_used_in_this_suite' }), // Core V2 S0-C11 7c: no E-7 application here
   failedAttemptFinality: async () => ({ kind: 'finality_absent' as const }), // Core V2 R3-F2: the Owner's display read only; not used in this suite
@@ -723,6 +725,81 @@ describeWithEnv('late-capture dispute attribution, Billing consumer (Core V2 S0-
       await reconcile();
       expect(await caseOf('chargeback_refund_overlap', d.disputeId)).toMatchObject({ detail: 'refund_and_chargeback', resolution: null });
       expect(await count(`SELECT count(*) AS n FROM reconciliation_case_resolution WHERE kind = 'chargeback_returned' AND "disputeId" = $1`, [d.disputeId])).toBe(0);
+    });
+
+    it('Core V2 R3-F2 B-0: a refund completed on ANOTHER capture of the payment request excludes the assisted loss from the report exactly as the recovery worker excludes it (R6F-4); reading writes nothing', async () => {
+      const impact = (paymentId: string) => send(request(server()).get(`/billing/admin/option-b-impact?paymentId=${paymentId}&limit=25`), 'owner-tok', null);
+      const state = (paymentId: string) => one(`SELECT
+          (SELECT count(*)::int FROM recovery_obligation o JOIN payment_dispute_loss l ON l."disputeId" = o."disputeId" WHERE l."paymentId" = $1) AS obligations,
+          (SELECT count(*)::int FROM recovery_review r JOIN payment_dispute_loss l ON l."disputeId" = r."disputeId" WHERE l."paymentId" = $1) AS reviews,
+          (SELECT count(*)::int FROM dispute_loss_effect e JOIN payment_dispute_loss l ON l."disputeId" = e."disputeId" WHERE l."paymentId" = $1) AS effects,
+          (SELECT count(*)::int FROM loss_effect_attestation a JOIN payment_dispute_loss l ON l."disputeId" = a."disputeId" WHERE l."paymentId" = $1) AS attestations,
+          (SELECT count(*)::int FROM financial_loss WHERE "paymentId" = $1) AS "financialLosses",
+          (SELECT coalesce(array_agg(status || ':' || coalesce("captureFactId"::text, '-') ORDER BY id), '{}') FROM refund_case WHERE "paymentId" = $1) AS "refundCases",
+          (SELECT count(*)::int FROM subscription_purchase_reversal v JOIN subscription_purchase p ON p.id = v."purchaseId" JOIN payment_request pr ON pr.id = p."paymentRequestId"
+            WHERE pr."paymentId" = $1) AS reversals`, [paymentId]);
+
+      // the positive control: an assisted request paid on its settling capture, fully charged back, with no refund anywhere on its request:
+      // a prospective obligation the report lists
+      const clean = await paid();
+      const dc = await lost(clean.s);
+      expect(await losses().apply(dc.disputeId)).toEqual({ kind: 'applied', outcome: 'none', reason: 'assisted_purchase_preserved' });
+      const listed = await impact(clean.s.paymentId);
+      expect(listed.status, JSON.stringify(listed.body)).toBe(200);
+      expect(listed.body.items).toEqual([expect.objectContaining({ disputeId: dc.disputeId, assessmentKind: 'prospective', automaticAction: 'none',
+        effect: expect.objectContaining({ category: 'recovery_obligation', state: 'not_applied' }), optionB: { result: 'could_proceed', reason: 'no_failed_refund_attempt' } })]);
+
+      // one payment request, two captures: S (the settling capture evidencing the assisted purchase) and D (a further, duplicate capture of it)
+      const x = await paid();
+      const dup = randomUUID();
+      captureAtPayment.set(dup, { kind: 'capture', capture: { factId: dup, paymentId: x.s.paymentId, amount: 700, currency: 'TND', basis: 'duplicate_capture', paymentStatus: 'succeeded',
+        conflicted: false, refundableOnItsOwn: true, attemptCaptures: 2, refund: 'none' } });
+      // a capture-specific refund of D only, completed by Payment's verified completion
+      const c = await openRefund({ paymentId: x.s.paymentId, captureFactId: dup, reason: 'duplicate_charge' });
+      expect(c.status, JSON.stringify(c.body)).toBe(201);
+      expect(c.body.capture).toEqual({ captureFactId: dup, basis: 'duplicate_capture' });
+      await send(request(server()).post(`/billing/admin/refund-cases/${c.body.id}/authorizations`), 'owner-tok', key()).send({ receiptSecret: randomBytes(32).toString('base64url') }).expect(201);
+      const att = await one(`SELECT id FROM refund_authorization_relay WHERE "refundCaseId" = $1`, [c.body.id]);
+      const ev = randomUUID();
+      await t.bus.deliver({ id: ev, name: 'refund.case_completed', payload: { refundCaseId: c.body.id, refundAuthorizationId: randomUUID(), refundAttemptId: att.id, paymentId: x.s.paymentId,
+        paymentRequestId: x.s.paymentRequestId, producer: 'billing-service', approvedAmount: Number(c.body.amount), currency: 'TND', completedAt: new Date().toISOString(), liveMode: false,
+        organizationId: ORG, purpose: 'assisted_settlement' }, headers: { eventId: ev, occurredAt: new Date().toISOString(), source: 'payment-service', version: 1 } });
+      await t.app.get(RefundEffectService).drainOnce();
+      expect(await one(`SELECT status, "paymentRequestId", "captureFactId" FROM refund_case WHERE id = $1`, [c.body.id]))
+        .toEqual({ status: 'completed', paymentRequestId: x.s.paymentRequestId, captureFactId: dup });
+
+      // a FULL loss of capture S: the purchase's capture's first full loss, an assisted effect; S itself was never refunded
+      const d = await lost(x.s);
+      expect(await lossOf(d.disputeId)).toMatchObject({ captureBasis: 'settling_capture' });
+      expect(await losses().apply(d.disputeId)).toEqual({ kind: 'applied', outcome: 'none', reason: 'assisted_purchase_preserved' });
+      expect(await effectOf(d.disputeId)).toMatchObject({ purchaseId: x.p.id });
+      expect(await one(`SELECT "firstFull" FROM capture_loss_cap WHERE "disputeId" = $1`, [d.disputeId])).toEqual({ firstFull: true });
+
+      // the report, BEFORE the worker visits: the loss is not a prospective obligation, so never could_proceed
+      const before = await state(x.s.paymentId);
+      const r1 = await impact(x.s.paymentId);
+      expect(r1.status, JSON.stringify(r1.body)).toBe(200);
+      expect(r1.body).toMatchObject({ reportOnly: true, policyInForce: 'option_a', evaluation: { losses: 0, complete: true }, page: { next: null } });
+      // not hidden by the overlap rule either: the report's exclusion is the worker's payment-request rule
+      expect((await one(`SELECT billing_loss_overlap($1) AS o`, [d.disputeId])).o).toBe(false);
+      expect(r1.body.items).toEqual([]);
+      expect(JSON.stringify(r1.body)).not.toContain(d.disputeId);
+      expect(await state(x.s.paymentId), 'the report writes nothing').toEqual(before);
+
+      // the recovery worker decides the same loss: a review (refund_completed), never an obligation
+      expect(await recovery().visit(d.disputeId)).toBe('review');
+      expect(await one(`SELECT reason FROM recovery_review WHERE "disputeId" = $1`, [d.disputeId])).toEqual({ reason: 'refund_completed' });
+      const after = await state(x.s.paymentId);
+      expect(after).toEqual({ ...before, reviews: before.reviews + 1 });
+      expect(after.obligations).toBe(0);
+
+      // after the decision the report still lists nothing for it, and still writes nothing
+      const r2 = await impact(x.s.paymentId);
+      expect(r2.status).toBe(200);
+      expect(r2.body.items).toEqual([]);
+      expect(await state(x.s.paymentId)).toEqual(after);
+      expect(await one(`SELECT status, "captureFactId" FROM refund_case WHERE id = $1`, [c.body.id])).toEqual({ status: 'completed', captureFactId: dup });
+      captureAtPayment.delete(dup);
     });
   });
 

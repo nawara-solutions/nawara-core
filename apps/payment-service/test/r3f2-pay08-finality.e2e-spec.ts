@@ -320,6 +320,11 @@ describeWithEnv('Core V2 R3-F2: PAY-08 finality visibility and refusal detail â€
     });
     return x;
   };
+  /** Core V2 R3-F2 B-0: the certificate PAY-08 should state for `ref`, from the mirror (id, version, expiry); the status is the test's expectation. */
+  const stated = async (ref: { id: string; version: number }, status: string) => {
+    const m = (await admin.query(`SELECT "expiresAt" FROM refund_capability_certificate WHERE id = $1 AND version = $2`, [ref.id, ref.version])).rows[0] as { expiresAt: Date | null };
+    return { id: ref.id, version: ref.version, expiresAt: m.expiresAt ? m.expiresAt.toISOString() : null, status };
+  };
   const relayRefusal = async (paymentId: string, caseId: string) => {
     const r = await requestRefund(paymentId, caseId);
     return { status: r.res.status, body: r.res.body as Row, attemptId: r.attemptId };
@@ -328,10 +333,12 @@ describeWithEnv('Core V2 R3-F2: PAY-08 finality visibility and refusal detail â€
   describe('F: PAY-08 finality, computed at read time from Payment\'s own evidence, fail closed', () => {
     it('F1 a certified failure is certified_final; an uncertified one is not_final (no_finality_record); only failed attempts, only the producer', async () => {
       const c = await certifiedFailure();
-      expect(await certified(() => entryOf(c.paymentId, c.attemptId))).toEqual({ refundAttemptId: c.attemptId, state: 'none', finality: 'certified_final', finalityBasis: 'certified' });
+      expect(await certified(() => entryOf(c.paymentId, c.attemptId))).toEqual({ refundAttemptId: c.attemptId, state: 'none', finality: 'certified_final', finalityBasis: 'certified',
+        certificate: await stated(FINALITY_REF, 'in_force') }); // B-0: the record's certificate, as the mirror states it
       const u = await submitted();
       await fail(u.attemptId);
-      expect(await entryOf(u.paymentId, u.attemptId)).toEqual({ refundAttemptId: u.attemptId, state: 'none', finality: 'not_final', finalityBasis: 'no_finality_record' });
+      expect(await entryOf(u.paymentId, u.attemptId)).toEqual({ refundAttemptId: u.attemptId, state: 'none', finality: 'not_final', finalityBasis: 'no_finality_record',
+        certificate: null }); // B-0: no record, no certificate (never fabricated)
       const live = await submitted();
       expect((await pay08(live.paymentId)).failedAttemptEvidence).toEqual([]);
       const payer = await request(t.app.getHttpServer()).get(`/payment/payments/${c.paymentId}/refunds`).set('authorization', 'Bearer buyer-jwt').expect(200);
@@ -343,7 +350,8 @@ describeWithEnv('Core V2 R3-F2: PAY-08 finality visibility and refusal detail â€
       expect((await certified(() => entryOf(c.paymentId, c.attemptId)))!.finality).toBe('certified_final');
       await revoke();
       try {
-        expect(await certified(() => entryOf(c.paymentId, c.attemptId))).toMatchObject({ finality: 'not_final', finalityBasis: 'certificate_not_in_force' });
+        expect(await certified(() => entryOf(c.paymentId, c.attemptId))).toMatchObject({ finality: 'not_final', finalityBasis: 'certificate_not_in_force',
+          certificate: await stated(FINALITY_REF, 'revoked') });
         expect(await mayStillPay(c.attemptId)).toBe(true); // the decision layer agrees: it may still pay
       } finally {
         await unrevoke();
@@ -354,14 +362,16 @@ describeWithEnv('Core V2 R3-F2: PAY-08 finality visibility and refusal detail â€
     it('F3 expiry: a certificate that expires turns its failure not_final (certificate_not_in_force); before that, the registry does not know it', async () => {
       const cert = await seedCertificate(new Date(Date.now() + 2500).toISOString());
       const x = await failedUnder(cert);
-      expect(await entryOf(x.paymentId, x.attemptId)).toMatchObject({ finality: 'not_final', finalityBasis: 'registry_not_final' }); // database in force, code registry: unknown
+      expect(await entryOf(x.paymentId, x.attemptId)).toMatchObject({ finality: 'not_final', finalityBasis: 'registry_not_final',
+        certificate: await stated(cert, 'in_force') }); // database in force, code registry: unknown (B-0: the mirror's status, never the finality)
       await new Promise((r) => setTimeout(r, 3000));
-      expect(await entryOf(x.paymentId, x.attemptId)).toMatchObject({ finality: 'not_final', finalityBasis: 'certificate_not_in_force' });
+      expect(await entryOf(x.paymentId, x.attemptId)).toMatchObject({ finality: 'not_final', finalityBasis: 'certificate_not_in_force', certificate: await stated(cert, 'expired') });
     });
 
     it('F4 code-registry withdrawal: the adapter no longer declaring the finality makes it not_final (registry_not_final)', async () => {
       const c = await certifiedFailure();
-      expect(await declare([CONTRACT_REF], () => entryOf(c.paymentId, c.attemptId))).toMatchObject({ finality: 'not_final', finalityBasis: 'registry_not_final' });
+      expect(await declare([CONTRACT_REF], () => entryOf(c.paymentId, c.attemptId))).toMatchObject({ finality: 'not_final', finalityBasis: 'registry_not_final',
+        certificate: await stated(FINALITY_REF, 'in_force') });
       expect(await entryOf(c.paymentId, c.attemptId)).toMatchObject({ finality: 'not_final', finalityBasis: 'registry_not_final' }); // the default: not declared
     });
 
@@ -400,16 +410,32 @@ describeWithEnv('Core V2 R3-F2: PAY-08 finality visibility and refusal detail â€
       const x = await storedUnapplied('rejected', (fn) => certified(fn));
       await certified(() => recoveryWindow(1, () => recovery.recoverOnce()));
       expect((await row(x.attemptId)).status).toBe('failed');
-      expect(await certified(() => entryOf(x.paymentId, x.attemptId))).toMatchObject({ finality: 'not_final', finalityBasis: 'no_finality_record' });
+      expect(await certified(() => entryOf(x.paymentId, x.attemptId))).toMatchObject({ finality: 'not_final', finalityBasis: 'no_finality_record', certificate: null });
     });
 
     it('F7 historical and inconsistent rows fail closed: a failure without evidence, and evidence that does not match the attempt', async () => {
       const h = await submitted();
       await fixture(`UPDATE refund_attempt SET status = 'failed', "failureCode" = 'declined', "completedAt" = now() WHERE id = $1`, [h.attemptId]); // LABELLED FIXTURE: history
-      expect(await certified(() => entryOf(h.paymentId, h.attemptId))).toMatchObject({ finality: 'not_final', finalityBasis: 'no_finality_record' });
+      expect(await certified(() => entryOf(h.paymentId, h.attemptId))).toMatchObject({ finality: 'not_final', finalityBasis: 'no_finality_record', certificate: null });
       const c = await certifiedFailure();
       await fixture(`UPDATE refund_attempt SET "failureCode" = 'expired' WHERE id = $1`, [c.attemptId]); // LABELLED FIXTURE: evidence for another code
-      expect(await certified(() => entryOf(c.paymentId, c.attemptId))).toMatchObject({ finality: 'not_final', finalityBasis: 'finality_record_inconsistent' });
+      expect(await certified(() => entryOf(c.paymentId, c.attemptId))).toMatchObject({ finality: 'not_final', finalityBasis: 'finality_record_inconsistent',
+        certificate: null }); // B-0: an inconsistent record states no certificate
+    });
+
+    it('F10 (B-0) certificate metadata: the identity only, never the fingerprint or content; a record naming a certificate the mirror lacks is unregistered', async () => {
+      const c = await certifiedFailure();
+      const body = await certified(() => pay08(c.paymentId));
+      const fp = (await admin.query(`SELECT fingerprint, content FROM refund_capability_certificate WHERE id = $1 AND version = $2`, [FINALITY_REF.id, FINALITY_REF.version])).rows[0] as { fingerprint: string; content: string };
+      const raw = JSON.stringify(body);
+      expect(raw).not.toContain(fp.fingerprint);
+      expect(raw).not.toContain('fingerprint');
+      expect(raw).not.toContain('approvalRef');
+      expect(Object.keys((body.failedAttemptEvidence as Row[])[0]!.certificate as Row).sort()).toEqual(['expiresAt', 'id', 'status', 'version']);
+      // LABELLED FIXTURE (triggers off): the record names a version the mirror does not hold: unregistered, not in force, never certified
+      await fixture(`UPDATE refund_attempt_failure_finality SET "certificateVersion" = 99 WHERE "refundAttemptId" = $1`, [c.attemptId]);
+      expect(await certified(() => entryOf(c.paymentId, c.attemptId))).toMatchObject({ finality: 'not_final', finalityBasis: 'certificate_not_in_force',
+        certificate: { id: FINALITY_REF.id, version: 99, expiresAt: null, status: 'unregistered' } });
     });
 
     it('F8 a revocation racing a read: the read is one snapshot under the capability lock; it is never certified_final after the revocation committed', async () => {
@@ -522,7 +548,8 @@ describeWithEnv('Core V2 R3-F2: PAY-08 finality visibility and refusal detail â€
       const u = await submitted();
       await fail(u.attemptId);
       const finality = t.app.get(RefundFinalityService);
-      const lie = vi.spyOn(finality, 'finalityOf').mockResolvedValue({ state: 'none', finality: 'certified_final', finalityBasis: 'certified' });
+      const lie = vi.spyOn(finality, 'finalityOf').mockResolvedValue({ state: 'none', finality: 'certified_final', finalityBasis: 'certified',
+        certificate: { id: 'forged-certificate', version: 1, expiresAt: null, status: 'in_force' } }); // B-0: even with a stated certificate
       try {
         expect(await entryOf(u.paymentId, u.attemptId)).toMatchObject({ finality: 'certified_final' }); // the (forced) statement is visible
         const r = await relayRefusal(u.paymentId, u.caseId);

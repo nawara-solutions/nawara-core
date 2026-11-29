@@ -1,7 +1,8 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { copyFileSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { ServiceUnavailableException } from '@nestjs/common';
 import pg from 'pg';
 import request from 'supertest';
@@ -4301,7 +4302,7 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
       });
 
       // ─── Core V2 R3-F2: the Owner-only finality DISPLAY (single-case read of the three loss case types; display only) ───
-      const finalityOf = (paymentId: string, entries: { refundAttemptId: string; finality: unknown; finalityBasis: unknown; state?: unknown }[] | 'malformed' | 'absent' | 'down' | 'not_found') => {
+      const finalityOf = (paymentId: string, entries: { refundAttemptId: string; finality: unknown; finalityBasis: unknown; state?: unknown; certificate?: unknown }[] | 'malformed' | 'absent' | 'down' | 'not_found') => {
         if (entries === 'down') return finalityReads.answers.set(paymentId, 'down');
         if (entries === 'absent') return finalityReads.answers.set(paymentId, parseFailedAttemptFinality(undefined));
         if (entries === 'not_found') return finalityReads.answers.set(paymentId, { kind: 'payment_not_found' });
@@ -4442,6 +4443,260 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
         expect(await recovery().visit(da)).toBe('opened');
         expect(finalityReads.calls.length, 'the workers, the evidence reader and recovery never read finality').toBe(calls);
         for (const id of [p.paymentId, q.paymentId, a.paymentId]) finalityReads.answers.delete(id);
+      });
+
+      // ─── Core V2 R3-F2 B-0: the Owner-only Option B IMPACT REPORT (report only; Option A stays in force) ───
+      const CERT = { id: 'simulation-refund-failure-finality', version: 1, expiresAt: null, status: 'in_force' };
+      /** LABELLED TEST AID: the report's per-Owner rate-limit counter is cleared (the limit itself is tested in B0-4). */
+      const unthrottle = () => admin.query(`DELETE FROM kit_rate_limit WHERE bucket = 'billing-option-b-impact'`);
+      const impact = async (query: string, bearer = 'owner-tok', status = 200) => {
+        await unthrottle();
+        return (await send(request(server()).get(`/billing/admin/option-b-impact?${query}`), bearer, null).expect(status)).body;
+      };
+      const itemOf = async (paymentId: string, disputeId: string) => {
+        const body = await impact(`paymentId=${paymentId}&limit=25`);
+        return body.items.find((i: { disputeId: string }) => i.disputeId === disputeId);
+      };
+      /** Every Billing row a financial decision writes or reads, for a before/after comparison (the report may write none of them). */
+      const ledger = async () => {
+        const n = async (table: string) => Number((await one(`SELECT count(*) AS n FROM ${table}`)).n);
+        return { losses: await n('financial_loss'), obligations: await n('recovery_obligation'), attestations: await n('loss_effect_attestation'),
+          markers: await n('refund_relay_failure_evidence'), cases: await n('reconciliation_case'), resolutions: await n('reconciliation_case_resolution'),
+          reviews: await n('recovery_review'), effects: await n('dispute_loss_effect'), relays: await n('refund_authorization_relay'), stalled: await n('stalled_work_review') };
+      };
+
+      it('R3-F2 B-0 (1) direct write-off, applied (retrospective): would_wait / could_proceed / unknown from Payment\'s CURRENT statement and its certificate; nothing changes', async () => {
+        const p = await directPurchase();
+        const r = await failedRelay(p.paymentId);
+        evidenceAt(p.paymentId, r.attemptId, 'none');
+        const disputeId = await loseAny(p.paymentId, p.amount);
+        await reconciliation().drainOnce();
+        expect((await moneyOf(p.paymentId, disputeId)).losses.map((l: { kind: string }) => l.kind)).toEqual(['direct_chargeback_write_off']); // Option A applied it
+        const before = await ledger();
+        const money = await moneyOf(p.paymentId, disputeId);
+        const at = (e: Record<string, unknown>) => finalityOf(p.paymentId, [{ refundAttemptId: r.attemptId, ...e } as never]);
+        const expectB = async (result: string, reason: string, attempt: Record<string, unknown> = {}) => {
+          const i = await itemOf(p.paymentId, disputeId);
+          expect(i).toMatchObject({ paymentId: p.paymentId, amount: p.amount, currency: 'TND', effect: { category: 'direct_chargeback_write_off', state: 'applied' },
+            assessmentKind: 'retrospective', automaticAction: 'none', optionB: { result, reason } });
+          expect(i.refundAttempts).toHaveLength(1);
+          expect(i.refundAttempts[0]).toMatchObject({ refundAttemptId: r.attemptId, ...attempt });
+          return i;
+        };
+        // historical / uncertified / recovery-applied failure: Payment holds no finality record -> would wait (no certificate is invented)
+        at({ finality: 'not_final', finalityBasis: 'no_finality_record', certificate: null });
+        await expectB('would_wait', 'failure_not_final', { finality: 'not_final', finalityBasis: 'no_finality_record', certificateStated: true, certificate: null, assessment: 'not_final' });
+        // certified, in force, unexpired -> could proceed (a hypothesis only: the applied effect stays exactly as it is)
+        at({ finality: 'certified_final', finalityBasis: 'certified', certificate: CERT });
+        await expectB('could_proceed', 'every_failure_certified_final', { certificate: CERT, assessment: 'certified_final' });
+        // revoked / expired certificates are not_final at Payment -> would wait
+        for (const status of ['revoked', 'expired']) {
+          at({ finality: 'not_final', finalityBasis: 'certificate_not_in_force', certificate: { ...CERT, status } });
+          await expectB('would_wait', 'failure_not_final', { certificate: { ...CERT, status }, assessment: 'not_final' });
+        }
+        // contradictions are never favourable: unknown
+        const cases: [Record<string, unknown>, string][] = [
+          [{ finality: 'certified_final', finalityBasis: 'certified', certificate: { ...CERT, expiresAt: '2020-01-01T00:00:00.000Z' } }, 'certificate_conflict'], // expired at observation
+          [{ finality: 'certified_final', finalityBasis: 'certified', certificate: { ...CERT, status: 'revoked' } }, 'certificate_conflict'],
+          [{ finality: 'certified_final', finalityBasis: 'certified', certificate: null }, 'certificate_conflict'],
+          [{ finality: 'certified_final', finalityBasis: 'certified' }, 'certificate_not_stated'], // an older Payment: no certificate field
+          [{ finality: 'certified_final', finalityBasis: 'certified', certificate: { ...CERT, fingerprint: 'x' } }, 'certificate_malformed'],
+          [{ finality: 'not_final', finalityBasis: 'no_finality_record', certificate: CERT }, 'certificate_conflict'],
+          [{ finality: 'not_final', finalityBasis: 'certificate_not_in_force', certificate: CERT }, 'certificate_conflict'],
+          [{ finality: 'not_final', finalityBasis: 'attempt_not_failed', certificate: null }, 'attempt_status_disagrees'],
+          [{ finality: 'certified_final', finalityBasis: 'no_finality_record', certificate: CERT }, 'conflicting_finality'],
+          [{ finality: 'certified_final', finalityBasis: 'certified', state: 'unmatched_fact', certificate: CERT }, 'conflicting_finality'],
+        ];
+        for (const [e, reason] of cases) {
+          at(e);
+          expect((await itemOf(p.paymentId, disputeId)).optionB, JSON.stringify(e)).toEqual({ result: 'unknown', reason });
+        }
+        // Payment's list omits the relay, is malformed or absent, the payment is unknown, or Payment is down: unknown, and the page says what failed
+        finalityOf(p.paymentId, [{ refundAttemptId: randomUUID(), finality: 'certified_final', finalityBasis: 'certified', certificate: CERT } as never]);
+        expect((await itemOf(p.paymentId, disputeId)).optionB).toEqual({ result: 'unknown', reason: 'payment_entry_missing' });
+        for (const [answer, reason] of [['malformed', 'payment_answer_malformed'], ['absent', 'payment_finality_absent'], ['not_found', 'payment_not_found']] as const) {
+          finalityOf(p.paymentId, answer);
+          expect((await itemOf(p.paymentId, disputeId)).optionB).toEqual({ result: 'unknown', reason });
+        }
+        finalityOf(p.paymentId, 'down');
+        const down = await impact(`paymentId=${p.paymentId}&limit=25`);
+        expect(down.evaluation).toEqual({ losses: down.items.length, paymentReads: { attempted: 1, answered: 0, failed: 1 }, complete: false });
+        expect(down.items.find((i: { disputeId: string }) => i.disputeId === disputeId).optionB).toEqual({ result: 'unknown', reason: 'payment_unavailable' });
+        expect(down).toMatchObject({ kind: 'option_b_impact_report', reportOnly: true, policyInForce: 'option_a', terminalFinancialFact: false, source: 'payment_pay08' });
+        // the report wrote nothing a decision reads, and the applied effect is unchanged (never reversed)
+        expect(await ledger()).toEqual(before);
+        expect(await moneyOf(p.paymentId, disputeId)).toEqual(money);
+        finalityReads.answers.delete(p.paymentId);
+      });
+
+      it('R3-F2 B-0 (2) a held loss (not applied, prospective) and an applied assisted obligation; several failed attempts; a loss without a failed attempt asks Payment nothing', async () => {
+        // held under Option A (credible evidence after the failure): not applied, prospective, its waiting case named
+        const h = await directPurchase();
+        const rh = await failedRelay(h.paymentId);
+        evidenceAt(h.paymentId, rh.attemptId, 'unmatched_fact');
+        const held = await loseAny(h.paymentId, h.amount);
+        await reconciliation().drainOnce();
+        await reconciliation().drainOnce();
+        const waiting = await waitingCase(held);
+        finalityOf(h.paymentId, [{ refundAttemptId: rh.attemptId, finality: 'not_final', finalityBasis: 'evidence_unresolved', certificate: null }]);
+        expect(await itemOf(h.paymentId, held)).toMatchObject({ effect: { category: 'direct_chargeback_write_off', state: 'not_applied', waitingCaseId: waiting.id },
+          assessmentKind: 'prospective', optionB: { result: 'would_wait', reason: 'failure_not_final' } });
+        // even a (forced) certified statement does not release it: the report is a hypothesis; the worker still holds the effect
+        finalityOf(h.paymentId, [{ refundAttemptId: rh.attemptId, finality: 'certified_final', finalityBasis: 'certified', certificate: CERT }]);
+        expect((await itemOf(h.paymentId, held)).optionB).toEqual({ result: 'could_proceed', reason: 'every_failure_certified_final' });
+        await reconciliation().drainOnce();
+        await reconciliation().drainOnce();
+        expect((await moneyOf(h.paymentId, held)).losses).toEqual([]);
+        // assisted first full loss: the obligation applied (Option A), seen as a retrospective recovery_obligation; two failed attempts on its movement
+        const a = await assistedPaid();
+        const r1 = await failedRelay(a.paymentId);
+        // a second attempt of the same refund case (a failed relay frees the case for a new authorization), failed too
+        await send(request(server()).post(`/billing/admin/refund-cases/${r1.caseId}/authorizations`), 'owner-tok', key()).send({ receiptSecret: randomBytes(32).toString('base64url') }).expect(201);
+        const r2 = { caseId: r1.caseId, attemptId: (await one(`SELECT id FROM refund_authorization_relay WHERE "refundCaseId" = $1 AND id <> $2`, [r1.caseId, r1.attemptId])).id as string };
+        pay08.answers.set(a.paymentId, { attempts: [r1, r2].map((x) => ({ refundAttemptId: x.attemptId, status: 'failed' as const, approvedBy: { userId: U.owner } })), refusals: [],
+          authorizations: [], unallocatedFacts: [], failedAttemptEvidence: [r1, r2].map((x) => ({ refundAttemptId: x.attemptId, state: 'none' as const })) });
+        await reconcileRelay(r2.attemptId);
+        expect((await one(`SELECT "attemptStatus" FROM refund_authorization_relay WHERE id = $1`, [r2.attemptId])).attemptStatus).toBe('failed');
+        pay08.answers.set(a.paymentId, { attempts: [r1, r2].map((x) => ({ refundAttemptId: x.attemptId, status: 'failed' as const, approvedBy: { userId: U.owner } })), refusals: [],
+          authorizations: [], unallocatedFacts: [], failedAttemptEvidence: [r1, r2].map((x) => ({ refundAttemptId: x.attemptId, state: 'none' as const })) });
+        const da = await lose(a.paymentId, a.amount);
+        expect(await recovery().visit(da)).toBe('opened');
+        const both = (e1: Record<string, unknown>, e2: Record<string, unknown> | null) => finalityOf(a.paymentId,
+          [{ refundAttemptId: r1.attemptId, ...e1 }, ...(e2 ? [{ refundAttemptId: r2.attemptId, ...e2 }] : [])] as never);
+        const certifiedE = { finality: 'certified_final', finalityBasis: 'certified', certificate: CERT };
+        both(certifiedE, certifiedE);
+        const ia = await itemOf(a.paymentId, da);
+        expect(ia).toMatchObject({ effect: { category: 'recovery_obligation', state: 'applied' }, assessmentKind: 'retrospective', automaticAction: 'none',
+          optionB: { result: 'could_proceed', reason: 'every_failure_certified_final' } });
+        expect(ia.refundAttempts.map((x: { refundAttemptId: string }) => x.refundAttemptId).sort()).toEqual([r1.attemptId, r2.attemptId].sort());
+        both(certifiedE, { finality: 'not_final', finalityBasis: 'database_not_final', certificate: CERT });
+        expect((await itemOf(a.paymentId, da)).optionB).toEqual({ result: 'would_wait', reason: 'failure_not_final' });
+        both(certifiedE, null); // one relay missing from Payment's answer: unknown (never could_proceed), whatever the other says
+        expect((await itemOf(a.paymentId, da)).optionB).toEqual({ result: 'unknown', reason: 'payment_entry_missing' });
+        // no failed refund attempt: Option B adds no condition; Payment is not asked
+        const n = await directPurchase();
+        const dn = await loseAny(n.paymentId, n.amount);
+        await reconciliation().drainOnce();
+        const calls = finalityReads.calls.length;
+        const page = await impact(`paymentId=${n.paymentId}&limit=25`);
+        expect(page.items.find((i: { disputeId: string }) => i.disputeId === dn)).toMatchObject({ refundAttempts: [], optionB: { result: 'could_proceed', reason: 'no_failed_refund_attempt' } });
+        expect(page.evaluation.paymentReads).toEqual({ attempted: 0, answered: 0, failed: 0 });
+        expect(finalityReads.calls.length).toBe(calls);
+        for (const id of [h.paymentId, a.paymentId]) finalityReads.answers.delete(id);
+      });
+
+      it('R3-F2 B-0 (3) Company and Platform isolation: a foreign Owner sees nothing of this Company (no item, count or Payment read); a Platform Auth refuses is skipped before Payment', async () => {
+        const p = await directPurchase();
+        const r = await failedRelay(p.paymentId);
+        evidenceAt(p.paymentId, r.attemptId, 'none');
+        const disputeId = await loseAny(p.paymentId, p.amount);
+        await reconciliation().drainOnce();
+        finalityOf(p.paymentId, [{ refundAttemptId: r.attemptId, finality: 'not_final', finalityBasis: 'no_finality_record', certificate: null }]);
+        expect(await itemOf(p.paymentId, disputeId)).toBeTruthy();
+        const calls = finalityReads.calls.length;
+        const foreign = await impact(`paymentId=${p.paymentId}&limit=25`, 'foreign-owner-tok');
+        expect(foreign.items).toEqual([]);
+        expect(foreign.evaluation).toEqual({ losses: 0, paymentReads: { attempted: 0, answered: 0, failed: 0 }, complete: true });
+        expect(foreign.page.next).toBeNull();
+        expect(finalityReads.calls.length).toBe(calls);
+        // the same Company, a Platform Auth now refuses (test-only mechanism): skipped before Payment is asked; nothing about it is counted
+        auth.platforms.set(PLATFORM, OTHER_COMPANY);
+        try {
+          const hidden = await impact(`paymentId=${p.paymentId}&limit=25`);
+          expect(hidden.items.find((i: { disputeId: string }) => i.disputeId === disputeId)).toBeUndefined();
+          // its id never leaves Billing, not even as a cursor (limit 1: the hidden loss would be the page's only row)
+          const one1 = await impact(`paymentId=${p.paymentId}&limit=1`);
+          expect(JSON.stringify(one1)).not.toContain(disputeId);
+          expect(JSON.stringify(hidden)).not.toContain(disputeId);
+          expect([one1.items, one1.page.next]).toEqual([[], null]);
+          // more than the scan bound of hidden losses never stops the pages: the cursor stays and only a skip count advances (no id)
+          const page0 = await impact(`limit=1`);
+          expect(JSON.stringify(page0)).not.toContain(disputeId);
+          expect(hidden.evaluation.paymentReads.attempted).toBe(0);
+          expect(finalityReads.calls.length).toBe(calls);
+          // upstream now ALLOWS the foreign Owner that Platform: Billing's Company filter alone excludes this Company's losses
+          const alone = await impact(`paymentId=${p.paymentId}&limit=25`, 'foreign-owner-tok');
+          expect(alone.items).toEqual([]);
+          expect(alone.evaluation.losses).toBe(0);
+          expect(finalityReads.calls.length).toBe(calls);
+        } finally {
+          auth.platforms.set(PLATFORM, COMPANY);
+        }
+        // malformed parameters: one answer, nothing read; the Company is never a parameter
+        for (const qs of ['limit=0', 'limit=26', 'limit=x', 'after=not-a-uuid', 'paymentId=nope', 'skip=-1', 'skip=1.5', 'skip=x', 'skip=1000001']) {
+          expect((await impact(qs, 'owner-tok', 400)).code).toBe('invalid_reconciliation_request');
+        }
+        expect(finalityReads.calls.length).toBe(calls);
+        // no bearer, or a non-Owner: refused before anything is read
+        await unthrottle();
+        expect((await request(server()).get(`/billing/admin/option-b-impact?paymentId=${p.paymentId}`)).status).toBe(401);
+        expect(finalityReads.calls.length).toBe(calls);
+        finalityReads.answers.delete(p.paymentId);
+      });
+
+      it('R3-F2 B-0 (4) bounded: keyset pages of at most 25 losses, ascending and complete, at most one Payment read per distinct payment per page; rate-limited per Owner', async () => {
+        const mine: string[] = [];
+        for (let k = 0; k < 3; k++) {
+          const p = await directPurchase();
+          const r = await failedRelay(p.paymentId);
+          evidenceAt(p.paymentId, r.attemptId, 'none');
+          mine.push(await loseAny(p.paymentId, p.amount));
+        }
+        await reconciliation().drainOnce();
+        const seen: string[] = [];
+        let cursor: { after: string | null; skip: number } = { after: null, skip: 0 };
+        for (let pages = 0; ; pages++) {
+          expect(pages, 'the report terminates').toBeLessThan(400);
+          const calls = finalityReads.calls.length;
+          const page = await impact(`limit=25${cursor.after ? `&after=${cursor.after}` : ''}${cursor.skip ? `&skip=${cursor.skip}` : ''}`);
+          expect(page.items.length).toBeLessThanOrEqual(25);
+          const payments = new Set(page.items.filter((i: { refundAttempts: unknown[] }) => i.refundAttempts.length > 0).map((i: { paymentId: string }) => i.paymentId));
+          expect(finalityReads.calls.length - calls).toBe(payments.size); // one read per distinct payment with a failed attempt, never per relay or per loss
+          expect(page.evaluation.paymentReads.attempted).toBe(payments.size);
+          seen.push(...page.items.map((i: { disputeId: string }) => i.disputeId));
+          if (page.page.next === null) break;
+          cursor = page.page.next;
+        }
+        expect([...seen].sort()).toEqual(seen); // keyset order
+        expect(new Set(seen).size).toBe(seen.length); // no loss twice
+        for (const d of mine) expect(seen).toContain(d);
+        // the rate limit: 20 reports per Owner per minute, then 429; nothing is read for a refused one
+        await unthrottle();
+        for (let k = 0; k < 20; k++) await send(request(server()).get('/billing/admin/option-b-impact?limit=1'), 'owner-tok', null).expect(200);
+        const calls = finalityReads.calls.length;
+        expect((await send(request(server()).get('/billing/admin/option-b-impact?limit=25'), 'owner-tok', null)).status).toBe(429);
+        expect(finalityReads.calls.length).toBe(calls);
+        await unthrottle();
+      });
+
+      it('R3-F2 B-0 (5) negative controls: report only: no decision path imports it, its answers never change an effect, and a decision makes no report read', async () => {
+        // source isolation: only the module (provider) and the controller (route) reference the report
+        const src = fileURLToPath(new URL('../src', import.meta.url));
+        const users: string[] = [];
+        const walk = (dir: string) => {
+          for (const f of readdirSync(dir, { withFileTypes: true })) {
+            const p = join(dir, f.name);
+            if (f.isDirectory()) walk(p);
+            else if (p.endsWith('.ts') && !p.endsWith('.spec.ts') && !p.endsWith('option-b-impact.service.ts') && readFileSync(p, 'utf8').includes('option-b-impact')) users.push(p.slice(src.length + 1)); // runtime sources only
+          }
+        };
+        walk(src);
+        expect(users.sort()).toEqual(['reconciliation/reconciliation.controller.ts', 'reconciliation/reconciliation.module.ts']);
+        const report = readFileSync(join(src, 'reconciliation', 'option-b-impact.service.ts'), 'utf8');
+        expect(report).not.toMatch(/\b(INSERT|UPDATE|DELETE)\b/); // its only write is the rate-limit counter (service-kit)
+        // an unapplied clean loss still applies under Option A while the report says would_wait; a held one stays held while it says could_proceed
+        const q = await directPurchase();
+        const rq = await failedRelay(q.paymentId);
+        evidenceAt(q.paymentId, rq.attemptId, 'none');
+        finalityOf(q.paymentId, [{ refundAttemptId: rq.attemptId, finality: 'not_final', finalityBasis: 'no_finality_record', certificate: null }]);
+        const clean = await loseAny(q.paymentId, q.amount);
+        const calls = finalityReads.calls.length;
+        await reconciliation().drainOnce();
+        await reconciliation().drainOnce();
+        expect(finalityReads.calls.length, 'the workers never read finality or the report').toBe(calls);
+        expect((await moneyOf(q.paymentId, clean)).losses.map((l: { kind: string }) => l.kind)).toEqual(['direct_chargeback_write_off']);
+        expect((await itemOf(q.paymentId, clean)).optionB).toEqual({ result: 'would_wait', reason: 'failure_not_final' }); // hypothesis only: Option A applied it
+        finalityReads.answers.delete(q.paymentId);
       });
     });
   });

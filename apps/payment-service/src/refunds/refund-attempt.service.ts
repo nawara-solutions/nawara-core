@@ -10,7 +10,7 @@ import { PAYMENT_MESSAGES } from '../messages.js';
 import type { PaymentRow } from '../payments/payment.types.js';
 import { ProviderRegistry } from '../providers/provider-registry.js';
 import { disputeExposure } from '../disputes/dispute.types.js';
-import { RefundFinalityService, type FinalityBasis } from './refund-finality.service.js';
+import { RefundFinalityService, type FinalityBasis, type FinalityCertificate } from './refund-finality.service.js';
 import { RECEIPT_AUTHORITY, type ReceiptAuthority, type ReceiptConsumption } from './receipt-authority.js';
 import { bindingOf, receiptDigest, type RefundAttemptRow, type RefundReason } from './refund.types.js';
 
@@ -562,6 +562,8 @@ export interface FailedAttemptEvidenceEntry {
   state: FailedAttemptEvidenceState;
   finality: 'certified_final' | 'not_final';
   finalityBasis: FinalityBasis;
+  /** Core V2 R3-F2 B-0 (additive, information only): the consistent finality record's certificate and its mirror status; null when none. */
+  certificate: FinalityCertificate | null;
 }
 
 /** What a verified request may insert: the capture it returns and the attempt its refund facts are bound to. */
