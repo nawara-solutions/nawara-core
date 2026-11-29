@@ -4609,6 +4609,9 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
           expect(JSON.stringify(one1)).not.toContain(disputeId);
           expect(JSON.stringify(hidden)).not.toContain(disputeId);
           expect([one1.items, one1.page.next]).toEqual([[], null]);
+          // more than the scan bound of hidden losses never stops the pages: the cursor stays and only a skip count advances (no id)
+          const page0 = await impact(`limit=1`);
+          expect(JSON.stringify(page0)).not.toContain(disputeId);
           expect(hidden.evaluation.paymentReads.attempted).toBe(0);
           expect(finalityReads.calls.length).toBe(calls);
           // upstream now ALLOWS the foreign Owner that Platform: Billing's Company filter alone excludes this Company's losses
@@ -4620,7 +4623,7 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
           auth.platforms.set(PLATFORM, COMPANY);
         }
         // malformed parameters: one answer, nothing read; the Company is never a parameter
-        for (const qs of ['limit=0', 'limit=26', 'limit=x', 'after=not-a-uuid', 'paymentId=nope']) {
+        for (const qs of ['limit=0', 'limit=26', 'limit=x', 'after=not-a-uuid', 'paymentId=nope', 'skip=-1', 'skip=1.5', 'skip=x', 'skip=1000001']) {
           expect((await impact(qs, 'owner-tok', 400)).code).toBe('invalid_reconciliation_request');
         }
         expect(finalityReads.calls.length).toBe(calls);
@@ -4641,18 +4644,18 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
         }
         await reconciliation().drainOnce();
         const seen: string[] = [];
-        let after: string | null = null;
+        let cursor: { after: string | null; skip: number } = { after: null, skip: 0 };
         for (let pages = 0; ; pages++) {
           expect(pages, 'the report terminates').toBeLessThan(400);
           const calls = finalityReads.calls.length;
-          const page = await impact(`limit=25${after ? `&after=${after}` : ''}`);
+          const page = await impact(`limit=25${cursor.after ? `&after=${cursor.after}` : ''}${cursor.skip ? `&skip=${cursor.skip}` : ''}`);
           expect(page.items.length).toBeLessThanOrEqual(25);
           const payments = new Set(page.items.filter((i: { refundAttempts: unknown[] }) => i.refundAttempts.length > 0).map((i: { paymentId: string }) => i.paymentId));
           expect(finalityReads.calls.length - calls).toBe(payments.size); // one read per distinct payment with a failed attempt, never per relay or per loss
           expect(page.evaluation.paymentReads.attempted).toBe(payments.size);
           seen.push(...page.items.map((i: { disputeId: string }) => i.disputeId));
           if (page.page.next === null) break;
-          after = page.page.next;
+          cursor = page.page.next;
         }
         expect([...seen].sort()).toEqual(seen); // keyset order
         expect(new Set(seen).size).toBe(seen.length); // no loss twice
@@ -4674,7 +4677,7 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
           for (const f of readdirSync(dir, { withFileTypes: true })) {
             const p = join(dir, f.name);
             if (f.isDirectory()) walk(p);
-            else if (p.endsWith('.ts') && !p.endsWith('option-b-impact.service.ts') && readFileSync(p, 'utf8').includes('option-b-impact')) users.push(p.slice(src.length + 1));
+            else if (p.endsWith('.ts') && !p.endsWith('.spec.ts') && !p.endsWith('option-b-impact.service.ts') && readFileSync(p, 'utf8').includes('option-b-impact')) users.push(p.slice(src.length + 1)); // runtime sources only
           }
         };
         walk(src);

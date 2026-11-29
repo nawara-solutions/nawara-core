@@ -25,7 +25,7 @@ const F2_FIELD = '{ caseId, caseType, kind: current_observation, terminalFinanci
   + 'or overrides nothing.';
 // Core V2 R3-F2 B-0 (REPORT ONLY): the hypothetical Option B impact report
 const B0_FIELD = '{ kind: option_b_impact_report, reportOnly: true, policyInForce: option_a, terminalFinancialFact: false, source: payment_pay08, observedAt, '
-  + 'evaluation: { losses, paymentReads: { attempted, answered, failed }, complete }, page: { limit, next (the last returned loss, or null), truncated (no visible loss within the 200-row scan bound) }, items: [{ disputeId, paymentId, amount, currency, '
+  + 'evaluation: { losses, paymentReads: { attempted, answered, failed }, complete }, page: { limit, next: { after, skip } or null (pass both back; never a loss the Owner cannot see) }, items: [{ disputeId, paymentId, amount, currency, '
   + 'lossRecordedAt, effect: { category (direct_chargeback_write_off | recovery_obligation), state (applied | not_applied), waitingCaseId }, assessmentKind '
   + '(prospective | retrospective), automaticAction: none, refundAttempts: [{ refundAttemptId, finality, finalityBasis, certificateStated, certificate '
   + '({ id, version, expiresAt, status } or null), assessment (not_final | certified_final | unknown), reason }], optionB: { result (would_wait | could_proceed | '
@@ -91,7 +91,8 @@ export class ReconciliationController {
   @Get('option-b-impact')
   @Header('Cache-Control', 'no-store')
   @ApiOperation({ summary: "R3-F2 B-0: what Option B (not in force) would conclude now for the Owner's losses that qualify for an automatic chargeback effect. Report only." })
-  @ApiQuery({ name: 'after', required: false, description: 'keyset cursor: the previous page\'s page.next (the last loss it returned; never a loss the Owner cannot see)' })
+  @ApiQuery({ name: 'after', required: false, description: 'keyset cursor: the previous page\'s page.next.after (the last loss it returned, never one the Owner cannot see)' })
+  @ApiQuery({ name: 'skip', required: false, description: 'with after: the previous page\'s page.next.skip (rows it scanned past without returning a loss)' })
   @ApiQuery({ name: 'limit', required: false, description: `1 to ${OPTION_B_IMPACT_MAX_LIMIT} losses (default 10); at most one Payment read per distinct payment` })
   @ApiQuery({ name: 'paymentId', required: false, description: 'only this payment\'s losses (a filter within the Owner\'s own Company, never a scope)' })
   @ApiResponse({ status: 200, description: B0_FIELD })
@@ -100,8 +101,9 @@ export class ReconciliationController {
   @ApiResponse(R403)
   @ApiResponse({ status: 429, description: 'rate_limited: at most 20 reports per Owner per minute' })
   @ApiResponse(R503)
-  async optionBImpact(@RefundOwner() owner: VerifiedRefundOwner, @Query('after') after?: string, @Query('limit') limit?: string, @Query('paymentId') paymentId?: string) {
-    return this.optionB.report(owner, { after: after?.toLowerCase(), limit, paymentId: paymentId?.toLowerCase() });
+  async optionBImpact(@RefundOwner() owner: VerifiedRefundOwner, @Query('after') after?: string, @Query('skip') skip?: string, @Query('limit') limit?: string,
+    @Query('paymentId') paymentId?: string) {
+    return this.optionB.report(owner, { after: after?.toLowerCase(), skip, limit, paymentId: paymentId?.toLowerCase() });
   }
 
   @Post('reconciliation-cases/:id/acknowledgement')

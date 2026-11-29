@@ -20,6 +20,8 @@ export const OPTION_B_IMPACT_RATE_BUCKET = 'billing-option-b-impact';
 /** Qualifying-loss rows read per SQL statement, and at most per report (so at most 8 statements; Auth is asked once per distinct Platform). */
 const SCAN_CHUNK = 25;
 export const OPTION_B_IMPACT_SCAN_ROWS = 200;
+/** The largest `skip` accepted (a count of rows a page scanned past without a visible loss). */
+export const OPTION_B_IMPACT_MAX_SKIP = 1_000_000;
 
 export type OptionBEffect = 'direct_chargeback_write_off' | 'recovery_obligation';
 export type OptionBResult = 'would_wait' | 'could_proceed' | 'unknown';
@@ -67,11 +69,13 @@ export class OptionBImpactReport {
     @Inject(BILLING_CONFIG) private readonly config: BillingConfig,
   ) {}
 
-  async report(owner: VerifiedRefundOwner, q: { after?: string; limit?: string; paymentId?: string }) {
+  async report(owner: VerifiedRefundOwner, q: { after?: string; skip?: string; limit?: string; paymentId?: string }) {
     if (this.config.isProduction) throw notFound();
     const limit = q.limit === undefined ? OPTION_B_IMPACT_DEFAULT_LIMIT : Number(q.limit);
     if (!Number.isInteger(limit) || limit < 1 || limit > OPTION_B_IMPACT_MAX_LIMIT || (q.after !== undefined && !UUID.test(q.after))
       || (q.paymentId !== undefined && !UUID.test(q.paymentId))) throw invalid();
+    const skip = q.skip === undefined ? 0 : Number(q.skip);
+    if (!/^\d{1,7}$/.test(q.skip ?? '0') || !Number.isInteger(skip) || skip > OPTION_B_IMPACT_MAX_SKIP) throw invalid();
     await this.rateLimit.assert(OPTION_B_IMPACT_RATE_BUCKET, `${owner.companyId}:${owner.userId}`, OPTION_B_IMPACT_RATE_LIMIT);
     const observedAt = new Date(); // Billing's clock as the report starts: every Payment read below starts after it
     // the Platform first (live, once per Platform): a loss the Owner may not see is skipped BEFORE Payment is asked anything about it, and its id never
@@ -79,10 +83,12 @@ export class OptionBImpactReport {
     const allowed = new Map<string, boolean>();
     const visible: LossRow[] = [];
     let scanFrom = q.after ?? null;
+    let offset = skip; // only the first statement skips: the rows a previous page scanned past without returning anything
     let scanned = 0;
     let exhausted = false;
     while (visible.length < limit && scanned < OPTION_B_IMPACT_SCAN_ROWS) {
-      const rows = await this.qualifyingLosses(owner.companyId, scanFrom, q.paymentId ?? null, SCAN_CHUNK);
+      const rows = await this.qualifyingLosses(owner.companyId, scanFrom, q.paymentId ?? null, SCAN_CHUNK, offset);
+      offset = 0;
       scanned += rows.length;
       for (const r of rows) {
         const platformId = r.platforms && r.platforms.length === 1 ? r.platforms[0]! : null;
@@ -99,10 +105,10 @@ export class OptionBImpactReport {
       scanFrom = rows[rows.length - 1]!.disputeId;
     }
     // more may follow: after the last returned loss (scanned-but-unreturned visible losses are read again by the next page; hidden ones are skipped
-    // again). No visible loss within the scan bound: no cursor, and the page says it stopped early (no id or count of what it skipped)
+    // again). No visible loss within the scan bound: the same cursor and how many rows to skip past it, so the next page always progresses and
+    // no hidden loss's id is ever returned (`skip` is a count only)
     const more = !exhausted || visible.length === limit;
-    const next = more && visible.length > 0 ? visible[visible.length - 1]!.disputeId : null;
-    const truncated = more && visible.length === 0;
+    const next = !more ? null : visible.length > 0 ? { after: visible[visible.length - 1]!.disputeId, skip: 0 } : { after: q.after ?? null, skip: skip + scanned };
     // one fresh PAY-08 read per distinct payment that has a failed relay on a loss's movement (never more than the page's losses)
     const reads = new Map<string, FailedAttemptFinalityRead | 'unavailable'>();
     for (const r of visible) {
@@ -128,7 +134,7 @@ export class OptionBImpactReport {
         // complete: every loss of this page was assessed from an answer (no read failed); `unknown` items may still exist for other reasons
         complete: failedReads === 0,
       },
-      page: { limit, next, truncated },
+      page: { limit, next },
       items,
     };
   }
@@ -138,7 +144,7 @@ export class OptionBImpactReport {
    * applied and still able to receive it (the same qualification as the waiting-case discovery and the two effect workers: not in overlap, no
    * recovery review, no other loss of the purchase or payment holding the effect, no completed refund). One statement: no per-loss query.
    */
-  private async qualifyingLosses(companyId: string, after: string | null, paymentId: string | null, limit: number): Promise<LossRow[]> {
+  private async qualifyingLosses(companyId: string, after: string | null, paymentId: string | null, limit: number, offset: number): Promise<LossRow[]> {
     const { rows } = await this.db.query<LossRow>(
       `WITH q AS (
          SELECT l."disputeId", l."paymentId", l."chargebackAmount" AS amount, trim(l."chargebackCurrency") AS currency, l."recordedAt" AS "lossRecordedAt", e."purchaseId",
@@ -171,8 +177,8 @@ export class OptionBImpactReport {
                  -- the recovery worker's own rule: any completed refund of the payment request makes the loss a review (R6F-4), never an obligation
                  AND NOT EXISTS (SELECT 1 FROM refund_case c WHERE c."paymentRequestId" = a."paymentRequestId" AND c.status = 'completed')
                  AND NOT EXISTS (SELECT 1 FROM recovery_obligation o WHERE o."purchaseId" = a."purchaseId"))))
-        ORDER BY a."disputeId" LIMIT $4`,
-      [companyId, after, paymentId, limit]);
+        ORDER BY a."disputeId" LIMIT $4 OFFSET $5`,
+      [companyId, after, paymentId, limit, offset]);
     return rows;
   }
 
