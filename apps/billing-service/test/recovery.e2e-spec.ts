@@ -4357,17 +4357,15 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
         }
         // the case read and the list are unchanged (no new field) and make no Payment finality read
         const calls = finalityReads.calls.length;
-        // every page (ordered by id, at most 200 each): the shared Company may hold more than one page of cases
-        const items: Record<string, unknown>[] = [];
-        for (let after: string | undefined; ;) {
-          const page = (await send(request(server()).get(`/billing/admin/reconciliation-cases?limit=200${after ? `&after=${after}` : ''}`), 'owner-tok', null).expect(200)).body.items as Record<string, unknown>[];
-          items.push(...page);
-          if (page.length < 200) break;
-          after = page[page.length - 1]!.id as string;
-        }
         for (const c of loss) {
+          // the list item at exactly this case's position (ordered by id; the cursor is the case's own predecessor of its type, so the
+          // SQL page's first row is this case whatever else, hidden or not, the shared Company holds)
+          const prev = (await admin.query(`SELECT p.id FROM reconciliation_case p JOIN reconciliation_case c ON c.id = $1
+            WHERE p."companyId" = c."companyId" AND p."caseType" = c."caseType" AND p.id < c.id ORDER BY p.id DESC LIMIT 1`, [c.id])).rows[0] as { id: string } | undefined;
+          const items = (await send(request(server()).get(`/billing/admin/reconciliation-cases?type=${c.caseType}&limit=1${prev ? `&after=${prev.id}` : ''}`),
+            'owner-tok', null).expect(200)).body.items as Record<string, unknown>[];
           const body = (await readCase(c.id).expect(200)).body as Record<string, unknown>;
-          expect(items.find((i) => i.id === c.id)).toEqual(body);
+          expect(items).toEqual([body]);
           for (const k of ['attempts', 'finality', 'finalityBasis', 'observedAt', 'terminalFinancialFact', 'paymentFinalityObservation']) expect(body).not.toHaveProperty(k);
         }
         expect(finalityReads.calls.length).toBe(calls);
