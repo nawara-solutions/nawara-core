@@ -452,34 +452,48 @@ describeWithEnv(
 
     // ───────────────────────────────────────────────────────────── V24, V15: refund admission versus chargeback ingestion (A2 / I1)
     it('V24, V15: under concurrent refund admissions and dispute ingestion, no refund attempt is admitted once the chargeback is recorded; a refund after it is refused at Payment and at Billing', async () => {
+      // Core V2 (V24 timing correction): which admissions are "after the loss" is decided by EXECUTION ORDER, never by comparing two millisecond
+      // wall-clock readings (which can be equal). The follow-up admissions start only after the loss's ingestion has answered and every racing
+      // admission has settled, so each is post-loss by construction and must be refused. A racing admission is post-loss only when it started after
+      // the loss answered on the MONOTONIC clock (`performance.now()`, compared only with itself); the database invariant below uses database time only.
       let admittedBefore = 0;
-      let refusedAfter = 0;
-      for (let round = 0; round < 6; round++) {
+      let racingRefusedAfter = 0;
+      let followUpRefused = 0;
+      const ROUNDS = 6;
+      const FOLLOW_UPS = 3;
+      for (let round = 0; round < ROUNDS; round++) {
         const p = await directPurchase();
         const ref = `v24-${randomUUID()}`;
-        const admissions: Promise<{ startedAt: number; status: number; code: string | null }>[] = [];
-        const admit = async () => {
-          const startedAt = Date.now();
+        type Admission = { startedMono: number; status: number; code: string | null };
+        const admissions: Promise<Admission>[] = [];
+        const admit = async (): Promise<Admission> => {
+          const startedMono = performance.now();
           const r = await call(PAYMENT_URL, 'POST', billingToPaymentToken.token, `/payment/payments/${p.paymentId}/refunds`,
             { refundAttemptId: randomUUID(), refundCaseId: randomUUID(), amount: PRICE, currency: 'TND', reason: 'customer_request', legalOverride: false, receiptSecret: randomBytes(32).toString('base64url') });
-          return { startedAt, status: r.status, code: r.json?.code ?? null };
+          return { startedMono, status: r.status, code: r.json?.code ?? null };
         };
         for (let i = 0; i < 4; i++) admissions.push(admit());
         const disputed = (async () => {
           await pause(round * 3);
           for (const event of ['opened', 'lost']) await call(PAYMENT_URL, 'POST', harnessToken.token, `/payment/simulation/payments/${p.paymentId}/disputes`, { commandId: `v24-${randomUUID()}`, disputeRef: ref, event });
-          return Date.now();
+          return performance.now(); // the loss has answered: recorded and committed
         })();
         for (let i = 0; i < 4; i++) admissions.push((async () => { await pause(5 + i * 5); return admit(); })());
-        const lostAt = await disputed;
+        const lostMono = await disputed;
         const outs = await Promise.all(admissions);
-        const later: Promise<{ startedAt: number; status: number; code: string | null }>[] = [];
-        for (let i = 0; i < 3; i++) later.push(admit());
-        for (const o of [...outs, ...(await Promise.all(later))]) {
-          if (o.startedAt > lostAt) {
-            expect(o.status, `an admission started after the loss was recorded: ${JSON.stringify(o)}`).not.toBe(201);
-            refusedAfter++;
+        // racing admissions (eight per round): one that started after the loss answered is refused; one that started before may be admitted or refused
+        for (const o of outs) {
+          if (o.startedMono > lostMono) {
+            expect(o.status, `a racing admission started after the loss was recorded: ${JSON.stringify(o)}`).not.toBe(201);
+            racingRefusedAfter++;
           }
+        }
+        // follow-up admissions: started strictly after the loss answered and after every racing admission settled (sequenced by the awaits above)
+        const later = await Promise.all(Array.from({ length: FOLLOW_UPS }, () => admit()));
+        for (const o of later) {
+          expect(o.startedMono, 'the follow-up admission started after the loss answered').toBeGreaterThanOrEqual(lostMono);
+          expect([o.status, o.code], `a follow-up admission after the recorded loss: ${JSON.stringify(o)}`).toEqual([409, 'refund_dispute_open']);
+          followUpRefused++;
         }
         // the invariant at Payment: no refund attempt was admitted after the chargeback fact. Payment allows ONE LIVE attempt at a time, so a later
         // attempt may follow one its authorization refused (these admissions carry no valid receipt); every admitted intent precedes the fact
@@ -489,13 +503,14 @@ describeWithEnv(
         admittedBefore += attempts.length;
         for (const a of attempts) expect(new Date(a.requestedAt).getTime(), 'the admitted attempt preceded the chargeback').toBeLessThanOrEqual(new Date(facts[0].observedAt).getTime());
       }
-      expect(refusedAfter).toBeGreaterThan(0);
+      expect(followUpRefused).toBe(ROUNDS * FOLLOW_UPS); // all 18 post-loss follow-up admissions were exercised and refused
+      const refusedAfter = racingRefusedAfter + followUpRefused;
       // V15 at Billing: a refund case of a charged-back payment is refused (Payment's exposure, read live)
       const p = await directPurchase();
       await lose(p.paymentId);
       const refused = await call(B1, 'POST', owners.a.token, '/billing/admin/refund-cases', { paymentId: p.paymentId, reason: 'customer_request' });
       expect(refused.status, JSON.stringify(refused.json)).toBe(409);
-      note('V24', `PASS: 6 rounds, 11 admissions each racing dispute ingestion on one payment; ${refusedAfter} admissions started after the loss was recorded, all refused; attempts admitted ${admittedBefore}, each before its chargeback fact`);
+      note('V24', `PASS: 6 rounds, 8 admissions each racing dispute ingestion on one payment and 3 follow-ups after it; ${refusedAfter} admissions started after the loss was recorded (${followUpRefused} follow-ups, ${racingRefusedAfter} racing), all refused; attempts admitted ${admittedBefore}, each before its chargeback fact`);
       note('V15', `PASS: after the chargeback, Payment refused every admission; Billing refused a new refund case (409 ${refused.json?.code})`);
     }, 600_000);
 
