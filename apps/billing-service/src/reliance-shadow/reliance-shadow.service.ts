@@ -51,8 +51,8 @@ const answerKey = (a: Omit<RelianceRecorded, 'evaluatedAt' | 'validUntil'> & { e
  * and no transaction, connection or lock held during a Payment call. It still shares the process, the database server and Payment's capacity.
  *
  * ONE WORKER PER INTENT: a claim moves `nextAt` RETRY_MINUTES on, which paces the intent and keeps other workers off it meanwhile. Every write of the handling
- * is FENCED on the claim (same `tries`, still open, under the row lock), so a worker that was paused past its claim writes nothing; and no request starts
- * after its own claim deadline. A process paused between that check and the start of a request could still send one duplicate: the same intent id, which
+ * is FENCED on the claim (same `tries`, still open, under the row lock), so a worker whose claim was superseded, or whose intent was closed, writes nothing;
+ * and no request starts after its own claim deadline. A worker whose claim merely ran out (no one claimed it since) may still store what it received. A process paused between that check and the start of a request could still send one duplicate: the same intent id, which
  * Payment answers idempotently, and whose answer the fence then discards. From `firstRequestStartedAt` on, a PAY-17 may exist at Payment, so the SAME intent is repeated until it is answered, conflicts or reaches the
  * horizon, whatever a later capability read says (another instance may answer). A stopped intent keeps all its rows; nothing is resolved by time.
  */

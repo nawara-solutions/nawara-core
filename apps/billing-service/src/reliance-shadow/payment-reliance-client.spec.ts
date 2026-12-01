@@ -136,6 +136,10 @@ describe('HttpPaymentRelianceClient (Core V2 R3-F2 M4b P1)', () => {
   });
 
   it('PAY-17: a conflict and each scope refusal keep their own kind; an unknown reason is bounded', async () => {
+    for (const attempts of [[null], [{}], [s1]]) { // an empty request answered with anything
+      answer(201, recorded({ attempts }));
+      expect((await client().record(PAYMENT, { ...request, attempts: [] })).kind, JSON.stringify(attempts)).toBe('unrecognized');
+    }
     answer(409, { code: 'reliance_conflict' });
     expect(await client().record(PAYMENT, request)).toEqual({ kind: 'conflict' });
     for (const reason of ['dispute_not_lost', 'capture_mismatch', 'attempts_mismatch', 'attempt_live', 'refund_evidence', 'failure_evidence_unresolved']) {

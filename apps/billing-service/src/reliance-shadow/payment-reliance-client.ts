@@ -137,6 +137,7 @@ export class HttpPaymentRelianceClient implements PaymentRelianceClient {
     if (!b || b.contractVersion !== RELIANCE_CONTRACT_VERSION || !isUuid(b.relianceId) || b.intentId !== intentId || !isInstant(b.evaluatedAt) || !isInstant(b.validUntil)
       || Date.parse(b.validUntil) < Date.parse(b.evaluatedAt) || !Array.isArray(b.attempts)) return { kind: 'unrecognized' };
     const statements = b.attempts.map(statement);
+    if (statements.some((s) => s === null)) return { kind: 'unrecognized' }; // a malformed statement is never an answer, even for an empty request
     const ids = statements.map((s) => s?.refundAttemptId ?? '').sort();
     if (new Set(ids).size !== ids.length || ids.join() !== [...attempts].sort().join()) return { kind: 'unrecognized' }; // a malformed statement never matches
     return { kind: 'recorded', answer: { relianceId: b.relianceId, evaluatedAt: b.evaluatedAt, validUntil: b.validUntil, attempts: statements as AttemptStatement[] } };

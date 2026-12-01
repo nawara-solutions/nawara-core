@@ -525,9 +525,10 @@ is unchanged and Option B stays disabled.
 - **Start (P1-2):** the database time of the first enabled pass, recorded once. An effect whose transaction began before it is never recorded, even if
   it committed later. Turning the flag off and on again does not move it: effects from the gap are recorded.
 - **Sending:** a claim moves the intent's next attempt 15 minutes on, which paces it and keeps other workers off it. Every write of a handling is fenced
-  on its claim (the same `tries`, still open, under the row lock), so a worker paused past its claim writes nothing. No request starts in a claim's last
-  2 minutes, which is longer than one call (`PAYMENT_TIMEOUT_MS`, 60 s at most). A process paused between that check and the start of a request could
-  still send one duplicate: the same intent id, which Payment answers idempotently, and whose answer the fence discards. "May have been sent" is stored before the first PAY-17; from then on the same id is repeated until
+  on its claim (the same `tries`, still open, under the row lock), so a worker whose claim was superseded, or whose intent was closed, writes nothing; one
+  whose claim merely ran out (nobody claimed it since) may still store what it received. No request starts in a claim's last 2 minutes, which is longer
+  than one call (`PAYMENT_TIMEOUT_MS`, 60 s at most). A process paused between that check and the start of a request could still send one duplicate: the
+  same intent id, which Payment answers idempotently; once another claim has taken over, the fence discards its answer. "May have been sent" is stored before the first PAY-17; from then on the same id is repeated until
   it is answered, conflicts or reaches 120 days after the effect. Nothing is resolved by time, and stopped intents keep every record.
 - **Isolation:** a pool of one connection of its own with short limits (2 s lock wait, 5 s statement), its own timer, no `FinancialWorkerGate`, no
   readiness check, no foreign key or row lock on an existing table, and no transaction, connection or lock held during a Payment call.
