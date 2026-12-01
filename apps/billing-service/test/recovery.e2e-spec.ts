@@ -5127,8 +5127,12 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
         });
 
         it('competing workers on both paths at once (two write-off passes, two visits per loss, two relay passes): no deadlock, no error, each effect, attestation and audit intent exactly once', async () => {
-          const direct = await Promise.all([directPurchase(), directPurchase()]);
-          const directLosses = await Promise.all(direct.map((d) => loseAny(d.paymentId, d.amount)));
+          // the fixtures one at a time (they share one payment dispatcher and one loss worker); only the WORKERS below run concurrently
+          const directLosses: string[] = [];
+          for (let i = 0; i < 2; i++) {
+            const d = await directPurchase();
+            directLosses.push(await loseAny(d.paymentId, d.amount));
+          }
           const assisted = [await assistedPaid(), await assistedPaid()];
           const assistedLosses: string[] = [];
           for (const a of assisted) assistedLosses.push(await lose(a.paymentId, a.amount));
