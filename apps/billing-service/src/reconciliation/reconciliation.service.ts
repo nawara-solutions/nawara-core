@@ -643,6 +643,7 @@ export class ReconciliationService {
    * FC-6: the direct final-lost chargeback write-off, once per chargeback fact; with a completed refund of the payment, a case instead. Core V2
    * S0-C14 items 5, 6: the write-off also WAITS while a refund of the loss's captured movement may still exist (local relays, then a fresh Payment
    * read for this decision only); the database re-checks the local half (`financial_loss_refund_live`). Nothing is written while it waits.
+   * Core V2 R3-F2 B-1b: a loss whose read the database refuses as not fresh waits too, on its own: the rest of the pass continues.
    */
   private async recognizeChargebackLosses(tally: { opened: number; losses: number }): Promise<void> {
     const { rows } = await this.db.query<{ disputeId: string; paymentId: string; paymentRequestId: string; chargebackFactId: string; amount: string; currency: string;
@@ -694,6 +695,13 @@ export class ReconciliationService {
           }, workerContext(l.chargebackFactId));
         });
       } catch (e) {
+        // Core V2 R3-F2 B-1b (R10-8): the database refused THIS loss's read as not fresh (0055). Its transaction rolled back (no attestation, write-off or
+        // audit), so it stays pending and the next pass decides again from a new read. The refusal stands and stays an ERROR in the log (it can mean clock
+        // skew); it only no longer stops the other losses and the case resolutions of this pass. Any other failure still ends the pass.
+        if (pgConstraint(e) === 'loss_effect_attestation_stale') {
+          this.log.error(`direct_write_off_waiting dispute=${l.disputeId} reason=attestation_stale ${describeFailure(e)} — refused by the database; nothing recorded; the next pass decides again`);
+          continue;
+        }
         // a relay of the movement was recorded between the read and the insert: the database refused the write-off; it waits (V30)
         if (pgConstraint(e) !== 'financial_loss_refund_live') throw e;
         this.log.warn(`direct_write_off_waiting dispute=${l.disputeId} reason=relay_recorded_meanwhile — refused by the database; the next pass decides again`);
