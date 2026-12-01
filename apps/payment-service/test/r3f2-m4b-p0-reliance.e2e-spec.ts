@@ -49,6 +49,8 @@ describeWithEnv('Core V2 R3-F2 M4b P0: dormant reliance records — real Postgre
   let t: TestApp;
   let t2: TestApp;
   let narrow: TestApp; // billing-service holds only payment.reliance.record
+  let ungranted: TestApp; // the routes are mounted, but billing-service holds none of their operations (as every policy today)
+  let older: TestApp; // ReliancesModule is absent, as a Payment older than P0
   let admin: pg.Pool; // superuser: assertions and labelled fixtures
   let mig: pg.Pool; // the migrator (schema owner)
   let app: pg.Pool; // the runtime role, for direct SQL
@@ -86,10 +88,10 @@ describeWithEnv('Core V2 R3-F2 M4b P0: dormant reliance records — real Postgre
     await sim(`payments/${p.id}/attempts/${a.id}/outcomes`, { outcome: 'succeeded' });
     return p.id;
   };
-  const requestRefund = async (paymentId: string, caseId: string, companyId = COMPANY) => {
+  const requestRefund = async (paymentId: string, caseId: string, companyId = COMPANY, x = t) => {
     const body: Row = { refundAttemptId: randomUUID(), refundCaseId: caseId, amount: 9000, currency: 'TND', reason: 'customer_request', legalOverride: false };
     const r = auth.issue({ operation: 'refund', audience: 'payment-service', companyId, refundCaseId: caseId, paymentId, amount: 9000, currency: 'TND', reason: 'customer_request', legalOverride: false }, OWNER);
-    return { res: await post(t, `/payment/payments/${paymentId}/refunds`, billing.token, { ...body, receiptSecret: r.secret }), attemptId: body.refundAttemptId as string };
+    return { res: await post(x, `/payment/payments/${paymentId}/refunds`, billing.token, { ...body, receiptSecret: r.secret }), attemptId: body.refundAttemptId as string };
   };
   const submitted = async (companyId = COMPANY) => {
     const paymentId = await captured(companyId);
@@ -208,7 +210,8 @@ describeWithEnv('Core V2 R3-F2 M4b P0: dormant reliance records — real Postgre
     mig = new pg.Pool({ connectionString: urlAs(migRole, migPw), max: 3 });
     app = new pg.Pool({ connectionString: urlAs(appRole, appPw), max: 4 });
     auth = await startFakeReceiptServer();
-    const opts = (operations: string[]) => ({
+    const opts = (operations: string[], reliances = true) => ({
+      reliances,
       databaseUrl: urlAs(appRole, appPw), authClient, ownerAuthority, migrationsDirs: [kitMigrationsDir, paymentMigrationsDir], refundWorker: false,
       tokens: [{ caller: 'billing-service', digest: billing.digest }, { caller: 'simulation-harness', digest: harness.digest }],
       env: {
@@ -225,6 +228,8 @@ describeWithEnv('Core V2 R3-F2 M4b P0: dormant reliance records — real Postgre
     t = await createTestApp(opts(all));
     t2 = await createTestApp(opts(all));
     narrow = await createTestApp(opts(['payment.reliance.record']));
+    ungranted = await createTestApp(opts([]));
+    older = await createTestApp(opts([], false));
     worker = t.app.get(RefundWorker);
   });
   afterEach(async () => {
@@ -235,6 +240,8 @@ describeWithEnv('Core V2 R3-F2 M4b P0: dormant reliance records — real Postgre
     await t?.app.close();
     await t2?.app.close();
     await narrow?.app.close();
+    await ungranted?.app.close();
+    await older?.app.close();
     await auth?.close();
     await app?.end();
     await mig?.end();
@@ -744,7 +751,7 @@ describeWithEnv('Core V2 R3-F2 M4b P0: dormant reliance records — real Postgre
       const x = await relied();
       // every timed writer of every instance is stopped and drained (the outbox relay marks earlier events published by itself), then started again: what
       // changes here can only come from the routes. No table is excluded, so an event a route wrote would be seen.
-      const writers = [t, t2, narrow].flatMap((y) => [y.app.get(ExpirySweeper), y.app.get(AttemptResolver), y.app.get(CaptureReconciler), y.app.get(WebhookRetriever),
+      const writers = [t, t2, narrow, ungranted, older].flatMap((y) => [y.app.get(ExpirySweeper), y.app.get(AttemptResolver), y.app.get(CaptureReconciler), y.app.get(WebhookRetriever),
         y.app.get(OutboxRelayService).relay]);
       try {
         expect(await Promise.all(writers.map((w) => w.stop()))).not.toContain('timeout');
@@ -800,6 +807,85 @@ describeWithEnv('Core V2 R3-F2 M4b P0: dormant reliance records — real Postgre
       expect(readers.map((r) => r.name)).toEqual(['payment_reliance_attempt_insert_guard', 'payment_reliance_commit_check', 'payment_reliance_insert_guard', 'payment_reliance_outcome_insert_guard']);
       const triggers = await rows(`SELECT DISTINCT tgrelid::regclass::text AS t FROM pg_trigger WHERE NOT tgisinternal AND tgname LIKE 'payment_reliance%' ORDER BY 1`);
       expect(triggers.map((r) => r.t)).toEqual(['payment_reliance', 'payment_reliance_attempt', 'payment_reliance_outcome']);
+    });
+  });
+
+  describe('I: PAY-08 J advertises the reliance contract where its routes are mounted, and authorizes nothing', () => {
+    const pay08 = (paymentId: string, x = t, bearer = billing.token) => get(`/payment/payments/${paymentId}/refunds`, bearer, x);
+    const PAYER_FIELDS = ['attempts', 'authorizations', 'paymentId'];
+    const PRODUCER_FIELDS = [...PAYER_FIELDS, 'failedAttemptEvidence', 'observationConflicts', 'refusals', 'unallocatedFacts'].sort();
+
+    it('the producer reads exactly 1, the version PAY-17 answers; an instance without the routes omits it; every other field is the same', async () => {
+      const x = await relied({ certify: true });
+      const { body } = await pay08(x.paymentId).expect(200);
+      expect(body.relianceContractVersion).toBe(1);
+      expect((await record(x.paymentId, x.body()).expect(201)).body.contractVersion).toBe(body.relianceContractVersion);
+      const before = (await pay08(x.paymentId, older).expect(200)).body;
+      expect(Object.keys(before).sort()).toEqual(PRODUCER_FIELDS);
+      const { relianceContractVersion: _version, ...rest } = body;
+      expect(rest).toEqual(before);
+      expect((await record(x.paymentId, x.body(), older)).status).toBe(404); // the routes are really absent there
+    });
+
+    it('it is not an authorization: advertised to a producer that holds no reliance operation, whose every call is still 403', async () => {
+      const x = await relied();
+      expect((await pay08(x.paymentId, ungranted).expect(200)).body.relianceContractVersion).toBe(1);
+      const r = (await record(x.paymentId, x.body()).expect(201)).body;
+      const refused = [await record(x.paymentId, x.body(), ungranted), await outcome(r.relianceId, r.intentId, 'used', ungranted), await get(`/payment/reliances/${r.relianceId}`, billing.token, ungranted)];
+      expect(refused.map((y) => [y.status, y.body.code])).toEqual(Array(3).fill([403, 'operation_not_permitted']));
+      expect((await read(r.relianceId)).body.state).toBe('recorded');
+    });
+
+    it('only the producer is told: the payer\'s answer is unchanged, and every refusal is the same with and without the routes', async () => {
+      const x = await relied();
+      const foreign = await relied({ companyId: COMPANY2 });
+      await fixture(`UPDATE payment SET producer = 'other-service' WHERE id = $1`, [foreign.paymentId]); // LABELLED FIXTURE: another producer's payment
+      for (const y of [t, older]) {
+        expect(Object.keys((await pay08(x.paymentId, y, 'buyer-jwt').expect(200)).body).sort()).toEqual(PAYER_FIELDS);
+        const cases: Array<[string, string, number, string | undefined]> = [
+          [x.paymentId, harness.token, 403, 'operation_not_permitted'], // a valid service token without payment.read
+          [foreign.paymentId, billing.token, 404, 'not_found'], [randomUUID(), billing.token, 404, 'not_found'],
+          [x.paymentId, 'owner2-jwt', 404, 'not_found'], [x.paymentId, 'owner-jwt', 404, 'not_found'], // an Owner has no relation to this read, their own Company's included
+          [x.paymentId, 'nope', 401, undefined],
+        ];
+        for (const [paymentId, bearer, status, code] of cases) {
+          const res = await pay08(paymentId, y, bearer);
+          expect([res.status, res.body.code, 'relianceContractVersion' in res.body]).toEqual([status, code, false]);
+        }
+        expect((await request(y.app.getHttpServer()).get(`/payment/payments/${x.paymentId}/refunds`)).status).toBe(401);
+      }
+    });
+
+    it('replacement decides the same on an instance that advertises it and on one that does not, whether the earlier failure is certified or not', async () => {
+      const decide = async (y: TestApp, certify: boolean) => {
+        const x = await submitted();
+        await (certify ? certified(() => fail(x.attemptId)) : fail(x.attemptId));
+        const sims = y.app.get(SimulationPaymentProvider);
+        const saved = sims.capabilities;
+        Object.defineProperty(sims, 'capabilities', { value: Object.freeze({ ...saved, refundCapabilityCertificates: [CONTRACT_REF, FINALITY_REF] }), configurable: true, writable: true });
+        try {
+          const version = (await pay08(x.paymentId, y).expect(200)).body.relianceContractVersion ?? null;
+          const { res, attemptId } = await requestRefund(x.paymentId, x.caseId, COMPANY, y);
+          let dispatched: string | null = null;
+          if (res.status === 201) {
+            await admin.query(`UPDATE refund_attempt SET "workAfter" = NULL WHERE id = $1`, [attemptId]);
+            await y.app.get(RefundWorker).drainOnce();
+            dispatched = (await row(attemptId)).status;
+          }
+          return { version, decision: [res.status, res.body.code ?? null, res.body.refusalDetail ?? null, dispatched] };
+        } finally {
+          Object.defineProperty(sims, 'capabilities', { value: saved, configurable: true, writable: true });
+        }
+      };
+      for (const [certify, expected] of [[true, [201, null, null, 'submitted']], [false, [409, 'refund_in_progress', 'prior_may_still_pay', null]]] as const) {
+        expect(await decide(t, certify)).toEqual({ version: 1, decision: expected });
+        expect(await decide(older, certify)).toEqual({ version: null, decision: expected });
+      }
+    });
+
+    it('it comes from ReliancesModule alone: without refunds, or in production, nothing provides it', () => {
+      const { refunds: _refunds, ...withoutRefunds } = t.config;
+      for (const c of [withoutRefunds, { ...t.config, isProduction: true }]) expect(ReliancesModule.register(c as PaymentConfig).providers).toBeUndefined();
     });
   });
 });

@@ -89,6 +89,8 @@ export async function createTestApp(opts: {
   /** F-29: only for tests of the dormant PAY-13 mechanism. Absent: the application's own wiring, which refuses every Owner. */
   unmatchedFactAuthority?: UnmatchedFactAuthority;
   evidenceFiles?: DisputeEvidenceFiles;
+  /** Core V2 R3-F2 M4b: false leaves ReliancesModule out, as a Payment older than P0 (PAY-08 J then advertises nothing). */
+  reliances?: boolean;
 }): Promise<TestApp> {
   const logs: Record<string, unknown>[] = [];
   const config = loadPaymentConfig({
@@ -117,7 +119,7 @@ export async function createTestApp(opts: {
       RefundsModule.register(config, { receiptAuthority: opts.receiptAuthority, worker: opts.refundWorker }), // Core V2 S6b: as AppModule
       DisputesModule.register(config, { ownerAuthority: opts.ownerAuthority, evidenceFiles: opts.evidenceFiles }), // Core V2 S6e-D: as AppModule
       ReconciliationModule.register(config, { ownerAuthority: opts.ownerAuthority, unmatchedFactAuthority: opts.unmatchedFactAuthority }), // Core V2 S6h-P: as AppModule
-      ReliancesModule.register(config, { ownerAuthority: opts.ownerAuthority }), // Core V2 R3-F2 M4b P0: as AppModule
+      ...(opts.reliances === false ? [] : [ReliancesModule.register(config, { ownerAuthority: opts.ownerAuthority })]), // Core V2 R3-F2 M4b P0: as AppModule
       WebhooksModule,
       ...(config.simulation && !config.isProduction ? [SimulationModule] : []), // Core V2 S4f: as AppModule
     ],
