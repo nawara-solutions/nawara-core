@@ -2,14 +2,11 @@ import { Inject, Injectable } from '@nestjs/common';
 import { DbService, RateLimitService } from '@nawara/service-kit';
 import { BILLING_CONFIG } from '../config/billing-config.token.js';
 import type { BillingConfig } from '../config/billing-config.js';
-import { billingError, notFound } from '../domain/errors.js';
-import { BILLING_MESSAGES } from '../messages.js';
+import { notFound } from '../domain/errors.js';
 import { OWNER_AUTHORITY, type OwnerAuthority } from '../platforms/owner-authority.client.js';
 import { PAYMENT_REFUND_CLIENT, type FailedAttemptFinality, type FailedAttemptFinalityRead, type PaymentRefundClient, type StatedCertificate } from '../refunds/payment-refund-client.js';
 import type { VerifiedRefundOwner } from '../refunds/refund-owner.guard.js';
-
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-const invalid = () => billingError(400, 'invalid_reconciliation_request', BILLING_MESSAGES.invalidReconciliationRequest);
+import { OWNER_LOSS_MAX_SKIP, OWNER_LOSS_SCAN_ROWS, everyPlatformAllowed, invalidOwnerLossRequest, isOwnerLossId, ownerLossPage, scanVisibleLosses } from './owner-loss-page.js';
 
 /** Losses per page (default, maximum): every page asks Payment at most once per distinct payment, so at most `MAX_LIMIT` PAY-08 reads. */
 export const OPTION_B_IMPACT_DEFAULT_LIMIT = 10;
@@ -18,10 +15,9 @@ export const OPTION_B_IMPACT_MAX_LIMIT = 25;
 export const OPTION_B_IMPACT_RATE_LIMIT = { limit: 20, windowSec: 60 } as const;
 export const OPTION_B_IMPACT_RATE_BUCKET = 'billing-option-b-impact';
 /** Qualifying-loss rows read per SQL statement, and at most per report (so at most 8 statements; Auth is asked once per distinct Platform). */
-const SCAN_CHUNK = 25;
-export const OPTION_B_IMPACT_SCAN_ROWS = 200;
+export const OPTION_B_IMPACT_SCAN_ROWS = OWNER_LOSS_SCAN_ROWS;
 /** The largest `skip` accepted (a count of rows a page scanned past without a visible loss). */
-export const OPTION_B_IMPACT_MAX_SKIP = 1_000_000;
+export const OPTION_B_IMPACT_MAX_SKIP = OWNER_LOSS_MAX_SKIP;
 
 export type OptionBEffect = 'direct_chargeback_write_off' | 'recovery_obligation';
 export type OptionBResult = 'would_wait' | 'could_proceed' | 'unknown';
@@ -71,52 +67,16 @@ export class OptionBImpactReport {
 
   async report(owner: VerifiedRefundOwner, q: { after?: string; skip?: string; limit?: string; paymentId?: string }) {
     if (this.config.isProduction) throw notFound();
-    const limit = q.limit === undefined ? OPTION_B_IMPACT_DEFAULT_LIMIT : Number(q.limit);
-    if (!Number.isInteger(limit) || limit < 1 || limit > OPTION_B_IMPACT_MAX_LIMIT || (q.after !== undefined && !UUID.test(q.after))
-      || (q.paymentId !== undefined && !UUID.test(q.paymentId))) throw invalid();
-    const skip = q.skip === undefined ? 0 : Number(q.skip);
-    if (!/^\d{1,7}$/.test(q.skip ?? '0') || !Number.isInteger(skip) || skip > OPTION_B_IMPACT_MAX_SKIP) throw invalid();
+    const page = ownerLossPage(q, { defaultLimit: OPTION_B_IMPACT_DEFAULT_LIMIT, maxLimit: OPTION_B_IMPACT_MAX_LIMIT });
+    if (q.paymentId !== undefined && !isOwnerLossId(q.paymentId)) throw invalidOwnerLossRequest();
     await this.rateLimit.assert(OPTION_B_IMPACT_RATE_BUCKET, `${owner.companyId}:${owner.userId}`, OPTION_B_IMPACT_RATE_LIMIT);
     const observedAt = new Date(); // Billing's clock as the report starts: every Payment read below starts after it
-    // the Platform first (live, once per Platform): a loss the Owner may not see is skipped BEFORE Payment is asked anything about it, and its id never
-    // leaves Billing (the cursor is the last VISIBLE loss). Hidden losses are skipped by scanning on, in chunks, at most SCAN_ROWS rows per report.
-    const allowed = new Map<string, boolean>();
-    const visible: LossRow[] = [];
-    let scanFrom = q.after ?? null;
-    let offset = skip; // only the first statement skips: the rows a previous page scanned past without returning anything
-    let scanned = 0;
-    let exhausted = false;
-    while (visible.length < limit && scanned < OPTION_B_IMPACT_SCAN_ROWS) {
-      const rows = await this.qualifyingLosses(owner.companyId, scanFrom, q.paymentId ?? null, SCAN_CHUNK, offset);
-      offset = 0;
-      scanned += rows.length;
-      for (const r of rows) {
-        // EVERY Platform of the invoice's lines must be allowed (stricter than a case's single-Platform scope: an invoice spanning several Platforms is
-        // never treated as Platform-less here)
-        let seen = true;
-        for (const platformId of new Set((r.platforms ?? []).filter((x): x is string => typeof x === 'string'))) {
-          if (!allowed.has(platformId)) allowed.set(platformId, await this.owners.platformAllowed(owner.bearer, platformId, AbortSignal.timeout(this.config.authTimeoutMs)));
-          if (!allowed.get(platformId)) {
-            seen = false;
-            break;
-          }
-        }
-        if (seen && visible.length < limit) visible.push(r);
-      }
-      if (rows.length < SCAN_CHUNK) {
-        exhausted = true;
-        break;
-      }
-      scanFrom = rows[rows.length - 1]!.disputeId;
-    }
-    // more may follow: after the last returned loss (scanned-but-unreturned visible losses are read again by the next page; hidden ones are skipped
-    // again). No visible loss within the scan bound: the same cursor and how many rows to skip past it, so the next page always progresses and
-    // no hidden loss's id is ever returned (`skip` is a count only)
-    const more = !exhausted || visible.length === limit;
-    const continuation = !more ? null : visible.length > 0 ? { after: visible[visible.length - 1]!.disputeId, skip: 0 } : { after: q.after ?? null, skip: skip + scanned };
-    // never a continuation this route would refuse: past the skip bound the report stops and says so (`complete: false`)
-    const stoppedAtSkipLimit = continuation !== null && continuation.skip > OPTION_B_IMPACT_MAX_SKIP;
-    const next = stoppedAtSkipLimit ? null : continuation;
+    // the Platform first (live, once per Platform; EVERY Platform of the invoice's lines, stricter than a case's single-Platform scope): a loss the Owner
+    // may not see is skipped BEFORE Payment is asked anything about it, and its id never leaves Billing (`scanVisibleLosses`)
+    const allowed = everyPlatformAllowed((platformId) => this.owners.platformAllowed(owner.bearer, platformId, AbortSignal.timeout(this.config.authTimeoutMs)));
+    const { visible, next, stoppedAtSkipLimit } = await scanVisibleLosses(page,
+      (after, limit, offset) => this.qualifyingLosses(owner.companyId, after, q.paymentId ?? null, limit, offset),
+      (r) => allowed((r.platforms ?? []).filter((x): x is string => typeof x === 'string')));
     // one fresh PAY-08 read per distinct payment that has a failed relay on a loss's movement (never more than the page's losses)
     const reads = new Map<string, FailedAttemptFinalityRead | 'unavailable'>();
     for (const r of visible) {
@@ -142,7 +102,7 @@ export class OptionBImpactReport {
         // complete: every loss of this page was assessed from an answer (no read failed); `unknown` items may still exist for other reasons
         complete: failedReads === 0 && !stoppedAtSkipLimit,
       },
-      page: { limit, next, stoppedAtSkipLimit },
+      page: { limit: page.limit, next, stoppedAtSkipLimit },
       items,
     };
   }

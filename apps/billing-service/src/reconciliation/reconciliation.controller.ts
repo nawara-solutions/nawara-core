@@ -4,6 +4,7 @@ import type { Response } from 'express';
 import { requestTransitionContext } from '../domain/actors.js';
 import { idempotencyKey } from '../fees/fee-input.js';
 import { RefundOwner, RefundOwnerGuard, type VerifiedRefundOwner } from '../refunds/refund-owner.guard.js';
+import { FRESHNESS_REFUSALS_MAX_LIMIT, FRESHNESS_REFUSALS_MEANING, FreshnessRefusalReport } from './freshness-refusal-report.service.js';
 import { ACKNOWLEDGEMENT_REASONS, CASE_TYPES } from './reconciliation-cases.js';
 import { OPTION_B_IMPACT_MAX_LIMIT, OptionBImpactReport } from './option-b-impact.service.js';
 import { ReconciliationService } from './reconciliation.service.js';
@@ -32,6 +33,12 @@ const B0_FIELD = '{ kind: option_b_impact_report, reportOnly: true, policyInForc
   + 'unknown), reason } }] }. A hypothesis of what Option B\'s one added condition would conclude NOW, from fresh Payment reads: never stored or cached, read by '
   + 'no decision; missing, malformed, conflicting or unavailable evidence is unknown, never could_proceed; an applied effect is a retrospective risk observation, '
   + 'never a reversal candidate. It creates, holds, releases, overrides or allocates nothing.';
+// Core V2 R3-F2 B-1c (OBSERVATION ONLY): the recorded freshness refusals
+const B1C_FIELD = '{ kind: freshness_refusal_history, observationOnly: true, automaticAction: none, evidence: { completeness: incomplete, unit: recorded_utc_hours, meaning }, '
+  + 'page: { limit, next: { after, skip } or null (pass both back; never a loss the Owner cannot see), stoppedAtSkipLimit }, items: [{ disputeId, paymentId, amount, currency, '
+  + 'lossRecordedAt, effect: { category (direct_chargeback_write_off | recovery_obligation), state (applied | recovery_review | overlap | not_applied; derived now, first match '
+  + 'wins; not_applied claims no eligibility, current refusal or retry) }, observations: { earliestRecordedHour, latestRecordedHour, recordedObservationHours } }] }. '
+  + FRESHNESS_REFUSALS_MEANING;
 const ownerContext = (owner: VerifiedRefundOwner) => requestTransitionContext({ type: 'user', id: owner.userId, userKind: 'owner' });
 const asBody = (body: unknown): Record<string, unknown> => (body && typeof body === 'object' && !Array.isArray(body) ? (body as Record<string, unknown>) : {});
 
@@ -44,7 +51,8 @@ const asBody = (body: unknown): Record<string, unknown> => (body && typeof body 
 @Controller('billing/admin')
 @UseGuards(RefundOwnerGuard)
 export class ReconciliationController {
-  constructor(private readonly reconciliation: ReconciliationService, private readonly suspensions: RecoverySuspensionService, private readonly optionB: OptionBImpactReport) {}
+  constructor(private readonly reconciliation: ReconciliationService, private readonly suspensions: RecoverySuspensionService, private readonly optionB: OptionBImpactReport,
+    private readonly freshness: FreshnessRefusalReport) {}
 
   @Get('reconciliation-cases')
   @Header('Cache-Control', 'no-store')
@@ -104,6 +112,23 @@ export class ReconciliationController {
   async optionBImpact(@RefundOwner() owner: VerifiedRefundOwner, @Query('after') after?: string, @Query('skip') skip?: string, @Query('limit') limit?: string,
     @Query('paymentId') paymentId?: string) {
     return this.optionB.report(owner, { after: after?.toLowerCase(), skip, limit, paymentId: paymentId?.toLowerCase() });
+  }
+
+  // Core V2 R3-F2 B-1c (OBSERVATION ONLY; the Owner's GO of 2026-12-01): the same Owner guard; the Company is the verified Owner's, never a parameter
+  @Get('freshness-refusals')
+  @Header('Cache-Control', 'no-store')
+  @ApiOperation({ summary: "R3-F2 B-1c: the freshness refusals Billing recorded for the Owner's chargeback effects, by UTC hour. Incomplete evidence; read only; no action." })
+  @ApiQuery({ name: 'after', required: false, description: 'keyset cursor: the previous page\'s page.next.after (the last loss it returned, never one the Owner cannot see)' })
+  @ApiQuery({ name: 'skip', required: false, description: 'with after: the previous page\'s page.next.skip (rows it scanned past without returning a loss)' })
+  @ApiQuery({ name: 'limit', required: false, description: `1 to ${FRESHNESS_REFUSALS_MAX_LIMIT} losses (default 10)` })
+  @ApiResponse({ status: 200, description: B1C_FIELD })
+  @ApiResponse({ status: 400, description: 'invalid_reconciliation_request: a malformed cursor, skip or limit' })
+  @ApiResponse(R401)
+  @ApiResponse(R403)
+  @ApiResponse({ status: 429, description: 'rate_limited: at most 20 reads per Owner per minute' })
+  @ApiResponse(R503)
+  async freshnessRefusals(@RefundOwner() owner: VerifiedRefundOwner, @Query('after') after?: string, @Query('skip') skip?: string, @Query('limit') limit?: string) {
+    return this.freshness.report(owner, { after: after?.toLowerCase(), skip, limit });
   }
 
   @Post('reconciliation-cases/:id/acknowledgement')

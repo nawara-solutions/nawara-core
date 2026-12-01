@@ -19,6 +19,7 @@ import { OWNER_AUTHORITY, type OwnerAuthority } from '../platforms/owner-authori
 import type { VerifiedRefundOwner } from '../refunds/refund-owner.guard.js';
 import { captureLossOf, recordCaptureLoss } from '../refunds/dispute-loss.service.js';
 import { FinancialWorkerGate } from '../refunds/financial-safety.js';
+import { FRESHNESS_REFUSAL, FreshnessRefusalRecorder } from '../refunds/freshness-refusal-recorder.js';
 import { RefundEvidenceReader, type RefundEvidenceDecision } from '../refunds/refund-evidence.js';
 
 /** The worker's system identity (Audit catalog: `recovery_obligation.opened`). */
@@ -85,6 +86,7 @@ export class RecoveryService {
     @Inject(FRAUD_HOLD_RECEIPTS) private readonly receipts: FraudHoldReceipts,
     @Inject(FRAUD_EVIDENCE_FILES) private readonly files: FraudEvidenceFiles,
     private readonly evidence: RefundEvidenceReader,
+    private readonly refusals: FreshnessRefusalRecorder,
   ) {}
 
   start(intervalMs = 5000): void {
@@ -115,7 +117,9 @@ export class RecoveryService {
           if (o === 'waiting') tally.waiting++;
         } catch (e) {
           tally.failed++;
-          this.log.warn(`recovery_worker_retry dispute=${r.disputeId} ${describeFailure(e)} — nothing was applied; the next pass retries`);
+          const stale = pgConstraint(e) === FRESHNESS_REFUSAL; // B-1c: named in the log, and recorded below; the outcome and the retry are unchanged
+          this.log.warn(`recovery_worker_retry dispute=${r.disputeId} ${stale ? 'reason=attestation_stale ' : ''}${describeFailure(e)} — nothing was applied; the next pass retries`);
+          if (stale) await this.refusals.record(r.disputeId, 'recovery_obligation'); // its transaction has rolled back; observation only, it never throws
         }
       }
       return tally;

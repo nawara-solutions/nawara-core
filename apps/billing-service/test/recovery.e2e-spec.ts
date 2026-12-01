@@ -26,6 +26,7 @@ import type { PaymentDisputeClient, PaymentDisputeLoss } from '../src/refunds/pa
 import type { FraudEvidenceFiles, FraudHoldReceipts, GrantedFraudEvidence } from '../src/fraud-holds/fraud-hold-clients.js';
 import type { CaptureReadOutcome, FailedAttemptFinalityRead, PaymentRefundClient, PaymentRefunds } from '../src/refunds/payment-refund-client.js';
 import { parseFailedAttemptFinality } from '../src/refunds/payment-refund-client.js';
+import { FreshnessRefusalRecorder } from '../src/refunds/freshness-refusal-recorder.js';
 import { RefundEvidenceReader } from '../src/refunds/refund-evidence.js';
 import { RefundRelayReconciler } from '../src/refunds/refund-relay-reconciler.js';
 import { FinancialSafetyCheck } from '../src/refunds/financial-safety.js';
@@ -4270,20 +4271,38 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
         expect(await count(`SELECT count(*) AS n FROM loss_effect_attestation WHERE "disputeId" = $1`, [dq])).toBe(1);
       });
 
+      // ── shared by the B-1a, B-1b and B-1c freshness tests
+      const pidOf = async (c: pg.PoolClient) => (await c.query('SELECT pg_backend_pid() AS pid')).rows[0].pid as number;
+      /** Until the database itself says `blocked` waits for `holder`: bounded by round trips, never by a timer. */
+      const blockedBy = async (blocked: number, holder: number) => {
+        for (let i = 0; i < 20_000; i++) if ((await one('SELECT $2::int = ANY (pg_blocking_pids($1::int)) AS b', [blocked, holder])).b) return;
+        throw new Error(`backend ${blocked} never waited for ${holder}`);
+      };
+      /** LABELLED FIXTURE (superuser, triggers off): the loss was recorded one hour ago, so only the freshness rules can refuse a read. */
+      const agedLoss = (disputeId: string) => backdate(disputeId, `UPDATE payment_dispute_loss SET "recordedAt" = now() - interval '1 hour' WHERE "disputeId" = $1`);
+      const stale = { constraint: 'loss_effect_attestation_stale' };
+      /** Payment's read stamped by an app clock `offsetMs` from the DATABASE's (only `Date`, only inside the real evidence read of the chosen losses). */
+      const skewedCheck = (offsetOf: (disputeId: string) => number | null) => {
+        const original = (RefundEvidenceReader.prototype as unknown as { check: (disputeId: string) => ReturnType<RefundEvidenceReader['check']> }).check;
+        return vi.spyOn(RefundEvidenceReader.prototype, 'check').mockImplementation(async function (this: RefundEvidenceReader, disputeId: string) {
+          const offset = offsetOf(disputeId);
+          if (offset === null) return original.call(this, disputeId);
+          const now = (await one('SELECT clock_timestamp() AS now')).now as Date;
+          vi.useFakeTimers({ toFake: ['Date'], now: now.getTime() + offset });
+          try {
+            return await original.call(this, disputeId);
+          } finally {
+            vi.useRealTimers();
+          }
+        });
+      };
+
       // ── Core V2 R3-F2 B-1a (the Owner's GO of 2026-12-01; design Revision 10). CHARACTERIZATION: these tests pin what 0055 and the workers do TODAY,
       // including known limits. They are not approved behaviour and make no option safe. Barriers are database state (`pg_blocking_pids`) and times are
       // the database's, at microsecond precision (never rounded through a JavaScript Date); nothing waits for time to pass.
       describe('R3-F2 B-1a freshness characterization (PostgreSQL 16; known limits, not approved behaviour)', () => {
         const attestAt = `INSERT INTO loss_effect_attestation ("disputeId", effect, "clearedByRead", "paymentReadStartedAt") VALUES ($1, 'recovery_obligation', $2, $3::timestamptz)
           RETURNING clock_timestamp() - "paymentReadStartedAt" > interval '120 seconds' AS "olderThan120s"`;
-        const pidOf = async (c: pg.PoolClient) => (await c.query('SELECT pg_backend_pid() AS pid')).rows[0].pid as number;
-        /** Until the database itself says `blocked` waits for `holder`: bounded by round trips, never by a timer. */
-        const blockedBy = async (blocked: number, holder: number) => {
-          for (let i = 0; i < 20_000; i++) if ((await one('SELECT $2::int = ANY (pg_blocking_pids($1::int)) AS b', [blocked, holder])).b) return;
-          throw new Error(`backend ${blocked} never waited for ${holder}`);
-        };
-        /** LABELLED FIXTURE (superuser, triggers off): the loss was recorded one hour ago, so only the freshness rules can refuse a read. */
-        const agedLoss = (disputeId: string) => backdate(disputeId, `UPDATE payment_dispute_loss SET "recordedAt" = now() - interval '1 hour' WHERE "disputeId" = $1`);
         /** Sessions always destroyed, so a failed assertion leaves no lock, role or open transaction behind. */
         const sessions = async (fn: (effect: pg.PoolClient, fresh: pg.PoolClient, holder: pg.PoolClient) => Promise<void>) => {
           const open: pg.PoolClient[] = [];
@@ -4304,23 +4323,6 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
           return { p, r, disputeId, o: await obligationSql(p, disputeId) };
         };
         const boundary = `SELECT (transaction_timestamp() - interval '120 seconds')::text AS at`;
-        const stale = { constraint: 'loss_effect_attestation_stale' };
-        /** Payment's read stamped by an app clock `offsetMs` from the DATABASE's (only `Date`, only inside the real evidence read of the chosen losses). */
-        const skewedCheck = (offsetOf: (disputeId: string) => number | null) => {
-          const original = (RefundEvidenceReader.prototype as unknown as { check: (disputeId: string) => ReturnType<RefundEvidenceReader['check']> }).check;
-          return vi.spyOn(RefundEvidenceReader.prototype, 'check').mockImplementation(async function (this: RefundEvidenceReader, disputeId: string) {
-            const offset = offsetOf(disputeId);
-            if (offset === null) return original.call(this, disputeId);
-            const now = (await one('SELECT clock_timestamp() AS now')).now as Date;
-            vi.useFakeTimers({ toFake: ['Date'], now: now.getTime() + offset });
-            try {
-              return await original.call(this, disputeId);
-            } finally {
-              vi.useRealTimers();
-            }
-          });
-        };
-
         it('T1 the 120 s bound is measured from BEGIN: after a lock wait, the old transaction accepts a read that a new transaction refuses at the same moment', async () => {
           const { r, disputeId, o } = await agedAssisted();
           await sessions(async (effect, fresh, holder) => {
@@ -4487,6 +4489,7 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
           const d = await directPurchase();
           const r = await failedRelay(d.paymentId);
           const disputeId = await loseAny(d.paymentId, d.amount);
+          const observed = () => count(`SELECT count(*) AS n FROM loss_effect_freshness_refusal WHERE "disputeId" = $1`, [disputeId]); // B-1c
           const recorded = () => count(`SELECT (SELECT count(*) FROM financial_loss WHERE "disputeId" = $1) + (SELECT count(*) FROM loss_effect_attestation WHERE "disputeId" = $1) AS n`, [disputeId]);
           // LABELLED TEST AID: a faulty reader that forgets the failed relay; the database's OTHER attestation refusal
           const original = (RefundEvidenceReader.prototype as unknown as { check: (id: string) => ReturnType<RefundEvidenceReader['check']> }).check;
@@ -4515,6 +4518,7 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
           expect(await recorded()).toBe(0);
           await reconciliation().drainOnce();
           expect(await recorded(), 'one write-off and its attestation').toBe(2);
+          expect(await observed(), 'B-1c: only a freshness refusal is ever recorded').toBe(0);
         });
 
         it('T4 PostgreSQL 16: a deferred check normally runs at COMMIT, but SET CONSTRAINTS IMMEDIATE runs it early and COMMIT does not run it again (scratch schema only)', async () => {
@@ -4973,6 +4977,348 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
         expect((await moneyOf(q.paymentId, clean)).losses.map((l: { kind: string }) => l.kind)).toEqual(['direct_chargeback_write_off']);
         expect((await itemOf(q.paymentId, clean)).optionB).toEqual({ result: 'would_wait', reason: 'failure_not_final' }); // hypothesis only: Option A applied it
         finalityReads.answers.delete(q.paymentId);
+      });
+
+      // ─── Core V2 R3-F2 B-1c (migration 0058): durable, observation-only history of freshness refusals ───
+      describe('R3-F2 B-1c freshness-refusal history (observation only)', () => {
+        const TABLE = 'loss_effect_freshness_refusal';
+        const H = (hour: string) => `2031-03-04T${hour}Z`;
+        const rowsOf = async (disputeId: string) => (await admin.query(
+          `SELECT effect, to_char(hour AT TIME ZONE 'UTC', 'HH24:MI:SS') AS hour, to_char("firstObservedAt" AT TIME ZONE 'UTC', 'HH24:MI:SS') AS first FROM ${TABLE} WHERE "disputeId" = $1 ORDER BY hour`,
+          [disputeId])).rows as Row[];
+        /**
+         * LABELLED FIXTURE (schema owner, this disposable database only): the guard's clock is pinned to `at` while `fn` runs, then the real guard is put
+         * back. The product has no way to choose the time.
+         */
+        const atHour = async <T>(at: string, fn: () => Promise<T>): Promise<T> => {
+          const { def } = await one(`SELECT pg_get_functiondef('billing_loss_effect_freshness_refusal_guard()'::regprocedure) AS def`) as { def: string };
+          expect(def.split('clock_timestamp()')).toHaveLength(2);
+          await admin.query(def.replace('clock_timestamp()', `'${at}'::timestamptz`));
+          try {
+            return await fn();
+          } finally {
+            await admin.query(def);
+          }
+        };
+        const moneyRows = (disputeId: string) => count(`SELECT (SELECT count(*) FROM financial_loss WHERE "disputeId" = $1) + (SELECT count(*) FROM recovery_obligation WHERE "disputeId" = $1)
+          + (SELECT count(*) FROM loss_effect_attestation WHERE "disputeId" = $1) AS n`, [disputeId]);
+        const logOf = (service: unknown) => (service as { log: { error: (m: string) => void; warn: (m: string) => void } }).log;
+        const recorder = () => t.app.get(FreshnessRefusalRecorder);
+        const unthrottleHistory = () => admin.query(`DELETE FROM kit_rate_limit WHERE bucket = 'billing-freshness-refusals'`);
+        const history = async (query = 'limit=25', bearer = 'owner-tok', status = 200) => {
+          await unthrottleHistory();
+          return (await send(request(server()).get(`/billing/admin/freshness-refusals?${query}`), bearer, null).expect(status)).body;
+        };
+        /** Every page, as an Owner reads them. */
+        const allItems = async (limit = 25, bearer = 'owner-tok') => {
+          const items: Row[] = [];
+          let next: { after: string | null; skip: number } | null = { after: null, skip: 0 };
+          for (let pages = 0; next; pages++) {
+            expect(pages).toBeLessThan(200);
+            const body = await history(`limit=${limit}&skip=${next.skip}${next.after ? `&after=${next.after}` : ''}`, bearer);
+            expect(body.items.length).toBeLessThanOrEqual(limit);
+            items.push(...body.items);
+            next = body.page.next;
+          }
+          return items;
+        };
+        const itemFor = async (disputeId: string) => (await allItems()).find((i) => i.disputeId === disputeId);
+        /** A lost direct purchase ready for its write-off. */
+        const directLoss = async () => {
+          const d = await directPurchase();
+          const disputeId = await loseAny(d.paymentId, d.amount);
+          await agedLoss(disputeId);
+          return { ...d, disputeId };
+        };
+
+        it('direct write-off: one row per loss and UTC hour whatever the retries, a new row in another hour, nothing financial; the later write-off happens once and the history stays', async () => {
+          const d = await directLoss();
+          const unrecorded = vi.spyOn(logOf(recorder()), 'error');
+          const skew = skewedCheck((id) => (id === d.disputeId ? -600_000 : null));
+          try {
+            await atHour(H('05:06:07'), async () => {
+              await reconciliation().drainOnce();
+              expect(await rowsOf(d.disputeId)).toEqual([{ effect: 'direct_chargeback_write_off', hour: '05:00:00', first: '05:06:07' }]);
+              await reconciliation().drainOnce();
+            });
+            await atHour(H('05:59:59.999999'), () => reconciliation().drainOnce());
+            expect(await rowsOf(d.disputeId), 'the first report of the hour stays').toEqual([{ effect: 'direct_chargeback_write_off', hour: '05:00:00', first: '05:06:07' }]);
+            await atHour(H('06:00:00'), () => reconciliation().drainOnce());
+            expect((await rowsOf(d.disputeId)).map((x) => x.hour)).toEqual(['05:00:00', '06:00:00']);
+            expect(await moneyRows(d.disputeId)).toBe(0);
+            expect(unrecorded, 'a repeat is a no-op, not an error').not.toHaveBeenCalled();
+            expect(await itemFor(d.disputeId)).toEqual({ disputeId: d.disputeId, paymentId: d.paymentId, amount: d.amount, currency: 'TND', lossRecordedAt: expect.any(String),
+              effect: { category: 'direct_chargeback_write_off', state: 'not_applied' },
+              observations: { earliestRecordedHour: H('05:00:00.000'), latestRecordedHour: H('06:00:00.000'), recordedObservationHours: 2 } });
+          } finally {
+            skew.mockRestore();
+            unrecorded.mockRestore();
+          }
+          const kept = await rowsOf(d.disputeId);
+          await reconciliation().drainOnce();
+          await reconciliation().drainOnce();
+          expect(await count(`SELECT count(*) AS n FROM financial_loss WHERE "disputeId" = $1`, [d.disputeId])).toBe(1);
+          expect(await rowsOf(d.disputeId)).toEqual(kept);
+          expect(await itemFor(d.disputeId)).toMatchObject({ effect: { state: 'applied' }, observations: { recordedObservationHours: 2 } });
+        });
+
+        it('recovery obligation: the real worker records the refusal and names it in its log; its outcome is unchanged, other failures record nothing, and the history survives the later obligation', async () => {
+          const a = await assistedPaid();
+          const disputeId = await lose(a.paymentId, a.amount);
+          // LABELLED FIXTURE: the oldest loss, so it is in the worker's first batch
+          await backdate(disputeId, `UPDATE payment_dispute_loss SET "recordedAt" = now() - interval '300 days' WHERE "disputeId" = $1`);
+          const warned = vi.spyOn(logOf(recovery()), 'warn');
+          const lines = () => warned.mock.calls.map((c) => c[0]).filter((m) => m.includes(`recovery_worker_retry dispute=${disputeId}`));
+          try {
+            const { check } = RefundEvidenceReader.prototype as unknown as { check: (id: string) => ReturnType<RefundEvidenceReader['check']> };
+            const broken = vi.spyOn(RefundEvidenceReader.prototype, 'check').mockImplementation(async function (this: RefundEvidenceReader, id: string) {
+              if (id === disputeId) throw new Error('injected failure');
+              return check.call(this, id);
+            });
+            try {
+              expect((await recovery().drainOnce()).failed).toBe(1);
+            } finally {
+              broken.mockRestore();
+            }
+            expect([lines().length, lines().some((m) => m.includes('attestation_stale'))]).toEqual([1, false]);
+            expect(await rowsOf(disputeId), 'another failure is never a freshness refusal').toEqual([]);
+            const skew = skewedCheck((id) => (id === disputeId ? -600_000 : null));
+            try {
+              await atHour(H('07:30:00'), async () => {
+                for (let pass = 0; pass < 2; pass++) expect((await recovery().drainOnce()).failed).toBe(1);
+              });
+            } finally {
+              skew.mockRestore();
+            }
+            expect(lines().filter((m) => m.includes('reason=attestation_stale'))).toHaveLength(2);
+          } finally {
+            warned.mockRestore();
+          }
+          const kept = await rowsOf(disputeId);
+          expect(kept).toEqual([{ effect: 'recovery_obligation', hour: '07:00:00', first: '07:30:00' }]);
+          expect(await moneyRows(disputeId)).toBe(0);
+          expect(await itemFor(disputeId)).toMatchObject({ effect: { category: 'recovery_obligation', state: 'not_applied' } });
+          expect(await recovery().visit(disputeId)).toBe('opened');
+          expect(await rowsOf(disputeId)).toEqual(kept);
+          expect(await itemFor(disputeId)).toMatchObject({ effect: { state: 'applied' } });
+        });
+
+        it('two instances: both records wait for a third that is uncommitted; whether it commits or rolls back, exactly one row remains and nothing is reported as failed', async () => {
+          const dbs = [new DbService({ url: db.url, max: 1 }), new DbService({ url: db.url, max: 1 })];
+          const instances = dbs.map((x) => new FreshnessRefusalRecorder(x, { isProduction: false } as BillingConfig));
+          const errors = instances.map((x) => vi.spyOn(logOf(x), 'error'));
+          try {
+            for (const end of ['COMMIT', 'ROLLBACK']) {
+              const d = await directLoss();
+              const holder = await admin.connect();
+              try {
+                await atHour(H('08:15:00'), async () => {
+                  await holder.query('BEGIN');
+                  await holder.query(`INSERT INTO ${TABLE} ("disputeId", effect) VALUES ($1, 'direct_chargeback_write_off')`, [d.disputeId]);
+                  const holderPid = await pidOf(holder);
+                  const pending = Promise.all(instances.map((x) => x.record(d.disputeId, 'direct_chargeback_write_off')));
+                  let waiting = 0;
+                  for (let i = 0; i < 20_000 && waiting < 2; i++) waiting = await count('SELECT count(*) AS n FROM pg_stat_activity WHERE $1::int = ANY (pg_blocking_pids(pid))', [holderPid]);
+                  await holder.query(end);
+                  await pending;
+                  expect(waiting, 'both instances really raced the holder').toBe(2);
+                });
+              } finally {
+                holder.release(true);
+              }
+              expect(await rowsOf(d.disputeId), end).toEqual([{ effect: 'direct_chargeback_write_off', hour: '08:00:00', first: '08:15:00' }]);
+            }
+            for (const e of errors) expect(e).not.toHaveBeenCalled();
+          } finally {
+            for (const e of errors) e.mockRestore();
+            for (const x of dbs) await x.onApplicationShutdown();
+          }
+        });
+
+        it('the hour is the RECORDING hour: two refusals whose delayed records land in different hours give two recorded hours (never a bound on refusal hours)', async () => {
+          const d = await directLoss();
+          const { record } = FreshnessRefusalRecorder.prototype as unknown as { record: (id: string, effect: string) => Promise<void> };
+          const delayed: (() => Promise<void>)[] = [];
+          const held = vi.spyOn(FreshnessRefusalRecorder.prototype, 'record').mockImplementation(async function (this: FreshnessRefusalRecorder, id: string, effect: string) {
+            // at the moment of recording, the refused transaction is already gone: nothing of it is visible or pending
+            if (id === d.disputeId) {
+              expect(await moneyRows(id)).toBe(0);
+              delayed.push(() => record.call(this, id, effect));
+            }
+          });
+          const skew = skewedCheck((id) => (id === d.disputeId ? -600_000 : null));
+          try {
+            await reconciliation().drainOnce();
+            await reconciliation().drainOnce();
+          } finally {
+            skew.mockRestore();
+            held.mockRestore();
+          }
+          expect(delayed).toHaveLength(2);
+          await atHour(H('09:59:59'), delayed[0]!);
+          await atHour(H('10:00:00'), delayed[1]!);
+          expect((await rowsOf(d.disputeId)).map((x) => x.hour)).toEqual(['09:00:00', '10:00:00']);
+        });
+
+        it('a failed observation never permits or changes anything: the refusal stands, it is logged as an error, the pass goes on, and both workers retry as before', async () => {
+          const [x, y] = [await directLoss(), await directLoss()];
+          const a = await assistedPaid();
+          const assisted = await lose(a.paymentId, a.amount);
+          await backdate(assisted, `UPDATE payment_dispute_loss SET "recordedAt" = now() - interval '300 days' WHERE "disputeId" = $1`);
+          const errors = vi.spyOn(logOf(recorder()), 'error');
+          const skew = skewedCheck((id) => (id === x.disputeId || id === assisted ? -600_000 : null));
+          // LABELLED FIXTURE: every insert of an observation fails (always dropped)
+          await admin.query(`CREATE FUNCTION b1c_inject() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected observation failure'; END $$`);
+          await admin.query(`CREATE TRIGGER zz_b1c_inject BEFORE INSERT ON ${TABLE} FOR EACH ROW EXECUTE FUNCTION b1c_inject()`);
+          try {
+            await reconciliation().drainOnce(); // resolves
+            expect((await recovery().drainOnce()).failed).toBe(1);
+            expect([await moneyRows(x.disputeId), await moneyRows(assisted)], 'both refusals stand').toEqual([0, 0]);
+            expect(await count(`SELECT count(*) AS n FROM financial_loss WHERE "disputeId" = $1`, [y.disputeId]), 'the other loss is written').toBe(1);
+            const lines = errors.mock.calls.map((c) => c[0]);
+            expect(lines.filter((m) => m.startsWith(`freshness_refusal_unrecorded dispute=${x.disputeId} effect=direct_chargeback_write_off`))).toHaveLength(1);
+            expect(lines.filter((m) => m.startsWith(`freshness_refusal_unrecorded dispute=${assisted} effect=recovery_obligation`))).toHaveLength(1);
+            expect([await rowsOf(x.disputeId), await rowsOf(assisted)]).toEqual([[], []]);
+          } finally {
+            await admin.query(`DROP TRIGGER zz_b1c_inject ON ${TABLE}`);
+            await admin.query('DROP FUNCTION b1c_inject()');
+            errors.mockRestore();
+            skew.mockRestore();
+          }
+          await reconciliation().drainOnce();
+          expect(await count(`SELECT count(*) AS n FROM financial_loss WHERE "disputeId" = $1`, [x.disputeId])).toBe(1);
+          expect(await recovery().visit(assisted)).toBe('opened');
+        });
+
+        it('database, as a non-superuser role: unknown losses, another effect, supplied times, updates, deletes and truncation are refused; time is the database\'s, the hour is UTC, and an applied loss is accepted', async () => {
+          const d = await directLoss();
+          await reconciliation().drainOnce();
+          expect(await count(`SELECT count(*) AS n FROM financial_loss WHERE "disputeId" = $1`, [d.disputeId])).toBe(1); // applied before the late report below
+          const app = await asApp();
+          try {
+            const refused = (sql: string, params: unknown[], expected: Record<string, unknown>) => expect(tx(app, () => app.query(sql, params)), sql).rejects.toMatchObject(expected);
+            const insert = `INSERT INTO ${TABLE} ("disputeId", effect) VALUES ($1, $2)`;
+            await refused(insert, [randomUUID(), 'direct_chargeback_write_off'], { constraint: 'loss_effect_freshness_refusal_loss' });
+            for (const effect of ['recovery_obligation', 'other', null]) await refused(insert, [d.disputeId, effect], { constraint: 'loss_effect_freshness_refusal_loss' });
+            for (const column of ['hour', '"firstObservedAt"']) {
+              await refused(`INSERT INTO ${TABLE} ("disputeId", effect, ${column}) VALUES ($1, 'direct_chargeback_write_off', now())`, [d.disputeId], { constraint: 'loss_effect_freshness_refusal_supplied' });
+            }
+            expect(await rowsOf(d.disputeId)).toEqual([]);
+            // a session in a half-hour time zone still gets the UTC hour
+            await atHour(H('11:45:00'), async () => {
+              await app.query(`SET TIME ZONE 'Asia/Kolkata'`);
+              await tx(app, () => app.query(insert, [d.disputeId, 'direct_chargeback_write_off']));
+            });
+            expect(await rowsOf(d.disputeId)).toEqual([{ effect: 'direct_chargeback_write_off', hour: '11:00:00', first: '11:45:00' }]);
+            // the real clock: between two readings of the database's own clock
+            const before = (await one('SELECT clock_timestamp()::text AS at')).at as string;
+            await recorder().record(d.disputeId, 'direct_chargeback_write_off');
+            expect(await count(`SELECT count(*) AS n FROM ${TABLE} WHERE "disputeId" = $1 AND "firstObservedAt" BETWEEN $2::timestamptz AND clock_timestamp()
+              AND hour = date_trunc('hour', "firstObservedAt", 'UTC')`, [d.disputeId, before])).toBe(1);
+            for (const sql of [`UPDATE ${TABLE} SET effect = 'recovery_obligation'`, `DELETE FROM ${TABLE}`]) await refused(sql, [], { code: '23514' });
+            await refused(`TRUNCATE ${TABLE}`, [], { code: '42501' });
+            await expect(admin.query(`TRUNCATE ${TABLE}`), 'not even the schema owner, with its triggers on').rejects.toMatchObject({ code: '23514' });
+            expect(await rowsOf(d.disputeId)).toHaveLength(2);
+          } finally {
+            app.release(true);
+          }
+        });
+
+        it('the current state: recovery_review and overlap, in the documented order, and always from the rows as they are now', async () => {
+          const observe = (disputeId: string, effect: 'direct_chargeback_write_off' | 'recovery_obligation') => recorder().record(disputeId, effect);
+          const state = async (disputeId: string) => (await itemFor(disputeId))!.effect.state as string;
+          // a direct loss beside a refund that completes later: not applied, then overlap
+          const d = await directPurchase();
+          const rd = await relayed(d.paymentId);
+          const direct = await loseAny(d.paymentId, d.amount);
+          await observe(direct, 'direct_chargeback_write_off');
+          expect(await state(direct)).toBe('not_applied');
+          await completed(rd, d, 'direct_purchase');
+          expect(await state(direct)).toBe('overlap');
+          // an assisted loss in overlap, then also in review: the review wins
+          const a = await assistedPaid();
+          const ra = await relayed(a.paymentId);
+          const reviewed = await lose(a.paymentId, a.amount);
+          await observe(reviewed, 'recovery_obligation');
+          await completed(ra, a);
+          expect(await state(reviewed)).toBe('overlap');
+          expect(await recovery().visit(reviewed)).toBe('review');
+          expect((await one('SELECT billing_loss_overlap($1) AS o', [reviewed])).o).toBe(true);
+          expect(await state(reviewed)).toBe('recovery_review');
+          // an applied obligation whose refund completes afterwards: applied wins over the overlap
+          const b = await assistedPaid();
+          const rb = await failedRelay(b.paymentId);
+          const applied = await lose(b.paymentId, b.amount);
+          await observe(applied, 'recovery_obligation');
+          expect(await recovery().visit(applied)).toBe('opened');
+          await completed(rb, b);
+          expect((await one('SELECT billing_loss_overlap($1) AS o', [applied])).o).toBe(true);
+          expect(await state(applied)).toBe('applied');
+        });
+
+        it('Owner only: Company and Platform isolation, bounded pages, a rate limit, honest wording, no call to Payment and no row changed by reading', async () => {
+          const mine: string[] = [];
+          for (let i = 0; i < 3; i++) {
+            const d = await directLoss();
+            mine.push(d.disputeId);
+            await recorder().record(d.disputeId, 'direct_chargeback_write_off');
+          }
+          const calls = [...(Object.keys(refundsAtPayment) as (keyof PaymentRefundClient)[]).map((k) => vi.spyOn(refundsAtPayment, k)),
+            ...(Object.keys(paymentReconciliation) as (keyof PaymentReconciliationClient)[]).map((k) => vi.spyOn(paymentReconciliation, k)),
+            ...(Object.keys(paymentDisputes) as (keyof PaymentDisputeClient)[]).map((k) => vi.spyOn(paymentDisputes, k))];
+          const before = { ...(await ledger()), observations: await count(`SELECT count(*) AS n FROM ${TABLE}`) };
+          try {
+            const items = await allItems(1);
+            const seen = items.map((i) => i.disputeId as string);
+            expect(seen).toEqual([...new Set(seen)].sort()); // keyset order, no loss twice
+            for (const id of mine) expect(seen).toContain(id);
+            expect((await allItems(2)).map((i) => i.disputeId)).toEqual(seen);
+            const res = await send(request(server()).get('/billing/admin/freshness-refusals'), 'owner-tok', null).expect(200);
+            expect(res.headers['cache-control']).toBe('no-store');
+            expect(res.body).toMatchObject({ kind: 'freshness_refusal_history', observationOnly: true, automaticAction: 'none',
+              evidence: { completeness: 'incomplete', unit: 'recorded_utc_hours', meaning: expect.stringContaining('not a refusal count') } });
+            // another Company's Owner: nothing; then with the upstream Platform check allowing them too: Billing's Company filter alone excludes every item
+            const empty = { items: [], page: { limit: 25, next: null, stoppedAtSkipLimit: false } };
+            expect(await history('limit=25', 'foreign-owner-tok')).toMatchObject(empty);
+            auth.platforms.set(PLATFORM, OTHER_COMPANY);
+            try {
+              expect(await history('limit=25', 'foreign-owner-tok')).toMatchObject(empty);
+              const hidden = await history(); // the Company's own Owner, a Platform they may not see
+              expect(hidden.items).toEqual([]);
+              for (const id of seen) expect(JSON.stringify(hidden)).not.toContain(id);
+            } finally {
+              auth.platforms.set(PLATFORM, COMPANY);
+            }
+            for (const q of ['limit=0', 'limit=26', 'after=nope', 'skip=-1', 'skip=1000001']) expect((await history(q, 'owner-tok', 400)).code).toBe('invalid_reconciliation_request');
+            expect((await request(server()).get('/billing/admin/freshness-refusals')).status).toBe(401);
+            for (const bearer of ['operator-tok', 'member-tok']) expect((await send(request(server()).get('/billing/admin/freshness-refusals'), bearer, null)).status, bearer).toBe(403);
+            expect((await send(request(server()).get('/billing/admin/freshness-refusals'), producer.token, null)).status, 'a service token').toBe(401);
+            expect((await send(request(server()).post('/billing/admin/freshness-refusals'), 'owner-tok', key())).status, 'no action exists').toBe(404);
+            await unthrottleHistory();
+            for (let i = 0; i < 20; i++) await send(request(server()).get('/billing/admin/freshness-refusals?limit=1'), 'owner-tok', null).expect(200);
+            expect((await send(request(server()).get('/billing/admin/freshness-refusals?limit=1'), 'owner-tok', null)).status).toBe(429);
+            for (const c of calls) expect(c).not.toHaveBeenCalled();
+            expect({ ...(await ledger()), observations: await count(`SELECT count(*) AS n FROM ${TABLE}`) }).toEqual(before);
+          } finally {
+            for (const c of calls) c.mockRestore();
+            await unthrottleHistory();
+          }
+        });
+
+        it('isolation: only the recorder writes the table and only the Owner read reads it; no database function, view or other code uses it', async () => {
+          const src = fileURLToPath(new URL('../src', import.meta.url));
+          const using = (needle: string) => (readdirSync(src, { recursive: true }) as string[])
+            .filter((f) => f.endsWith('.ts') && !f.endsWith('.spec.ts') && readFileSync(join(src, f), 'utf8').includes(needle)).sort();
+          expect(using(TABLE)).toEqual(['reconciliation/freshness-refusal-report.service.ts', 'refunds/freshness-refusal-recorder.ts']);
+          expect(using('FreshnessRefusalReport')).toEqual(['reconciliation/freshness-refusal-report.service.ts', 'reconciliation/reconciliation.controller.ts', 'reconciliation/reconciliation.module.ts']);
+          expect(using('FreshnessRefusalRecorder')).toEqual(['reconciliation/reconciliation.service.ts', 'recovery/recovery.service.ts', 'refunds/freshness-refusal-recorder.ts', 'refunds/refund.module.ts']);
+          expect(readFileSync(join(src, 'refunds/freshness-refusal-recorder.ts'), 'utf8')).not.toMatch(/\b(SELECT|RETURNING|UPDATE|DELETE)\b/); // write-only
+          expect(readFileSync(join(src, 'reconciliation/freshness-refusal-report.service.ts'), 'utf8')).not.toMatch(/\b(INSERT|UPDATE|DELETE)\b|PAYMENT_/);
+          expect(readdirSync(billingMigrationsDir).filter((f) => readFileSync(join(billingMigrationsDir, f), 'utf8').includes(TABLE))).toEqual(['0058_r3f2_b1c_freshness_refusal.sql']);
+          expect((await admin.query(`SELECT proname FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND prosrc LIKE '%' || $1 || '%'`, [TABLE])).rows)
+            .toEqual([{ proname: 'billing_loss_effect_freshness_refusal_guard' }]);
+          expect((await admin.query(`SELECT viewname FROM pg_views WHERE schemaname = 'public' AND definition LIKE '%' || $1 || '%'`, [TABLE])).rows).toEqual([]);
+        });
       });
     });
   });

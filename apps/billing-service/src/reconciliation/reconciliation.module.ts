@@ -5,6 +5,7 @@ import { HttpOwnerAuthority, OWNER_AUTHORITY, type OwnerAuthority } from '../pla
 import { RefundCommandIdempotency } from '../refunds/refund-idempotency.js';
 import { RefundOwnerGuard } from '../refunds/refund-owner.guard.js';
 import { LateSuccessService } from './late-success.service.js';
+import { FreshnessRefusalReport } from './freshness-refusal-report.service.js';
 import { HttpPaymentReconciliationClient, PAYMENT_RECONCILIATION_CLIENT, type PaymentReconciliationClient } from './payment-reconciliation-client.js';
 import { OptionBImpactReport } from './option-b-impact.service.js';
 import { ReconciliationCases } from './reconciliation-cases.js';
@@ -28,6 +29,7 @@ export class ReconciliationModule {
       providers: [
         ReconciliationCases, LateSuccessService, ReconciliationService, RefundCommandIdempotency, RefundOwnerGuard,
         RecoverySuspensionService, // Core V2 S0-C14 WP C (items 10, 11): the Owner's T3 suspension and its revocation
+        FreshnessRefusalReport, // Core V2 R3-F2 B-1c: the Owner's read only (no worker or decision path injects it)
         OptionBImpactReport, // Core V2 R3-F2 B-0: the Owner's report only (no worker or decision path injects it)
         ...(opts.worker === false ? [] : [ReconciliationWorkerService]),
         {

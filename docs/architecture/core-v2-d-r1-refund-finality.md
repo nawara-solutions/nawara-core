@@ -420,6 +420,27 @@ dispatch, recovery or allocation behaviour changes. No migration.
 - **Isolation:** no worker, guard, evidence reader or decision path imports the report (a source test); tests show its answers never change an
   effect and a foreign Owner sees no item, count or Payment read.
 
+### 4f. R3-F2 B-1b and B-1c: freshness refusals are isolated per loss and recorded (implemented, development and simulation only)
+
+The Owner's GOs of 2026-12-01. Option A stays in force. 0055, eligibility, retry, hold, allocation and amount rules are unchanged; alerting and
+escalation (D3) are not decided.
+
+- **B-1b:** a direct write-off whose attestation 0055 refuses as not fresh (`loss_effect_attestation_stale`) waits on its own, logged as an error. The
+  rest of the reconciliation pass continues. Any other failure is handled as before.
+- **B-1c, the record:** `loss_effect_freshness_refusal` (migration 0058, append-only) holds at most one row per loss, effect and UTC hour. Both
+  effect workers report ONLY that refusal, after its transaction has rolled back, in a separate transaction. The database sets both times. A
+  failed record is an error in the log; it never permits an effect and changes no refusal, retry or other loss, though database waits can delay the pass.
+- **B-1c, the meaning:** incomplete evidence. A row says Billing RECORDED at least one refusal report in that hour. It is never a refusal count, a minimum
+  number of refusal hours, a duration, a cause or a fact about Payment; a missing hour proves nothing. No financial decision, database
+  function or worker selection reads it (a source and catalog test). Rows stay after the effect applies. Nothing deletes them: a retention period must be
+  decided before any production use.
+- **B-1c, the Owner's read:** `GET /billing/admin/freshness-refusals?after=&skip=&limit=` under `RefundOwnerGuard`, not in production. It returns the
+  verified Owner's Company only. EVERY product of the invoice must name a Platform, each verified live; otherwise the loss is not listed (stricter
+  than B-0). Each item has its earliest and latest recorded hours, `recordedObservationHours`, and the state now (`applied`, `recovery_review`,
+  `overlap`, `not_applied`; the first match wins). It calls neither Payment nor a provider, offers no action, allows 20 reads per Owner per minute and
+  uses B-0's bounded paging, including its accepted Low residual (`skip`, §4e).
+- **Deployment:** the migration first, then Billing. An older Billing records nothing, so the history is partial until every instance is updated.
+
 ## 5. Provider certification requirements (Q3)
 
 A `provider`-scope certificate is added only by a reviewed PR that the Owner merges, with:

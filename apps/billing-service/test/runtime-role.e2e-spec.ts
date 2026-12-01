@@ -141,6 +141,7 @@ describeWithEnv('runtime database role: the service runs as a non-owner, DML-onl
         late_settlement_attestation: ['INSERT', 'SELECT'], late_settlement_application: ['INSERT', 'SELECT'], late_settlement_evidence: ['INSERT', 'SELECT'], // S6g (0040)
         capture_loss_cap: ['INSERT', 'SELECT'], // Core V2 S0-C10 (0049): append-only for the runtime role
         recovery_restriction_suspension_event: ['INSERT', 'SELECT'], // Core V2 S0-C14 (0050): append-only suspension evidence
+        loss_effect_freshness_refusal: ['INSERT', 'SELECT'], // Core V2 R3-F2 B-1c (0058): append-only observations
       };
       for (const [table, privileges] of Object.entries(expected)) {
         const grants = await owner.query(`SELECT privilege_type FROM information_schema.role_table_grants WHERE grantee = $1 AND table_name = $2 ORDER BY 1`, [appRole, table]);
@@ -332,6 +333,11 @@ describeWithEnv('runtime database role: the service runs as a non-owner, DML-onl
         'ALTER TABLE reconciliation_case_followup DISABLE TRIGGER reconciliation_case_followup_10_append_only',
         'TRUNCATE reconciliation_case_followup',
         'TRUNCATE reconciliation_case_opening_ref',
+        // Core V2 R3-F2 B-1c (migration 0058): nor switch off its guards, erase an observation or replace the function that sets its time
+        'ALTER TABLE loss_effect_freshness_refusal DISABLE TRIGGER loss_effect_freshness_refusal_05_guard',
+        'ALTER TABLE loss_effect_freshness_refusal DISABLE TRIGGER loss_effect_freshness_refusal_10_append_only',
+        'TRUNCATE loss_effect_freshness_refusal',
+        'CREATE OR REPLACE FUNCTION billing_loss_effect_freshness_refusal_guard() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$',
         'ALTER TABLE currency DROP CONSTRAINT currency_pkey CASCADE',
         'SET session_replication_role = replica',
         'CREATE OR REPLACE FUNCTION billing_allocate_invoice_number(text, text) RETURNS text LANGUAGE sql AS $$ SELECT \'1\' $$',

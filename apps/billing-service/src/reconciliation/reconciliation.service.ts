@@ -13,6 +13,7 @@ import { RefundCommandIdempotency } from '../refunds/refund-idempotency.js';
 import type { VerifiedRefundOwner } from '../refunds/refund-owner.guard.js';
 import { LateSuccessService } from './late-success.service.js';
 import { trustedLossCompany } from './loss-scope.js';
+import { FRESHNESS_REFUSAL, FreshnessRefusalRecorder } from '../refunds/freshness-refusal-recorder.js';
 import { RefundEvidenceReader } from '../refunds/refund-evidence.js';
 import { PAYMENT_REFUND_CLIENT, type CaptureReadOutcome, type FailedAttemptFinalityRead, type PaymentRefundClient } from '../refunds/payment-refund-client.js';
 import { PAYMENT_RECONCILIATION_CLIENT, type PaymentItem, type PaymentItemKind, type PaymentReconciliationClient } from './payment-reconciliation-client.js';
@@ -130,6 +131,7 @@ export class ReconciliationService {
     @Inject(OWNER_AUTHORITY) private readonly owners: OwnerAuthority,
     @Inject(BILLING_CONFIG) private readonly config: BillingConfig,
     private readonly evidence: RefundEvidenceReader,
+    private readonly refusals: FreshnessRefusalRecorder,
   ) {}
 
   start(intervalMs = 10_000): void {
@@ -698,8 +700,9 @@ export class ReconciliationService {
         // Core V2 R3-F2 B-1b (R10-8): the database refused THIS loss's read as not fresh (0055). Its transaction rolled back (no attestation, write-off or
         // audit), so it stays pending and the next pass decides again from a new read. The refusal stands and stays an ERROR in the log (it can mean clock
         // skew); it only no longer stops the other losses and the case resolutions of this pass. Any other failure still ends the pass.
-        if (pgConstraint(e) === 'loss_effect_attestation_stale') {
+        if (pgConstraint(e) === FRESHNESS_REFUSAL) {
           this.log.error(`direct_write_off_waiting dispute=${l.disputeId} reason=attestation_stale ${describeFailure(e)} — refused by the database; nothing recorded; the next pass decides again`);
+          await this.refusals.record(l.disputeId, 'direct_chargeback_write_off'); // B-1c: observation only, its own transaction; it never throws
           continue;
         }
         // a relay of the movement was recorded between the read and the insert: the database refused the write-off; it waits (V30)

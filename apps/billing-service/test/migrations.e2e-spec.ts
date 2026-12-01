@@ -69,6 +69,7 @@ const BILLING_MIGRATIONS = [
   '0055_r3_failure_evidence_attestation.sql', // Core V2 R3: failure-evidence markers, effect attestations and the two effect guards' extension
   '0056_g3_stalled_work_review.sql', // Core V2 G3: escalation-only stalled-work review items and their exit observations
   '0057_g2_reconciliation_case_followup.sql', // Core V2 G2: append-only follow-up evidence of existing reconciliation cases and V3 opening refs
+  '0058_r3f2_b1c_freshness_refusal.sql', // Core V2 R3-F2 B-1c: append-only, observation-only freshness refusals by UTC hour
 ];
 /** The Stage 2/3 schema plus Stage 12.2's `subscription` (SDD 28 and 34.1; migrations 0010/0011/0015 add a column, 0012 an index, 0014 drops one and 0016 replaces one, not a table) and Core V2 S1b's provenance tables (0017), S1e-2's payment_event_origin (0018) and S3a's invoice_entitlement (0020) S3b's subscription_settlement (0021) and S3c's personal subscription ledger (0022) and S3d's billing_platform (0023) and S3f's fee tables (0025) and checkout_idempotency (0026) and S5a's assistance tables (0029) and S5b's settlement channel, cash-return obligation and late-settlement record (0030) and S5c's disputes, dispute responses and corrections (0031) and S6a's refund cases and their idempotency (0033) and S6b's authorization relays (0034) and S6c's case completions (0035) and S6d's commercial effects (0036). The exact-set assertions are the tripwire against a table for a DEFERRED concept. */
 const STAGE_2_TABLES = [
@@ -77,7 +78,7 @@ const STAGE_2_TABLES = [
   'currency', 'dispute_loss_effect', 'dispute_loss_effect_attempt', 'event_provenance', 'event_provenance_conflict', 'fee_cap', 'fee_command_idempotency',
   'fee_delegation', 'fee_delegation_revocation', 'fee_proposal', 'financial_loss', 'financial_loss_adjustment', 'fraud_hold', 'fraud_hold_compensation',
   'fraud_hold_evidence', 'fraud_hold_expiry', 'fraud_hold_release', 'inbox', 'invoice', 'invoice_entitlement', 'invoice_line', 'invoice_number_sequence',
-  'kit_rate_limit', 'late_settlement_application', 'late_settlement_attestation', 'late_settlement_evidence', 'loss_effect_attestation', 'outbox', 'payment_dispute_loss',
+  'kit_rate_limit', 'late_settlement_application', 'late_settlement_attestation', 'late_settlement_evidence', 'loss_effect_attestation', 'loss_effect_freshness_refusal', 'outbox', 'payment_dispute_loss',
   'payment_event_origin', 'payment_event_receipt', 'payment_late_success', 'payment_request', 'personal_subscription', 'platform_currency', 'price', 'product',
   'reconciliation_case', 'reconciliation_case_followup', 'reconciliation_case_opening_ref', 'reconciliation_case_resolution', 'reconciliation_contest_evidence', 'reconciliation_observation_evidence', 'reconciliation_unallocated_evidence', 'recovery_obligation', 'recovery_payment', 'recovery_restriction_suspension_event', 'recovery_review', 'recovery_settlement_channel',
   'recovery_surplus', 'recovery_surplus_confirmation', 'recovery_surplus_external', 'recovery_surplus_refund', 'refund_authorization_relay', 'refund_case',
