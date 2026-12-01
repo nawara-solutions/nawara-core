@@ -4396,28 +4396,30 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
           expect(await recovery().visit(disputeId), 'a correct clock: the next visit decides normally').toBe('opened');
         });
 
-        it('T3 R10-8: one stale write-off ends the whole reconciliation pass (later write-offs and both case-resolution steps are skipped); no effect is written and a fresh pass recovers', async () => {
-          // independent work: a waiting case whose effect now exists, so `resolveOpen` alone would resolve it
-          const held = await assistedPaid();
-          pay08.answers.set(held.paymentId, 'down');
-          const heldLoss = await lose(held.paymentId, held.amount);
-          await reconciliation().drainOnce();
-          expect(await waitingCase(heldLoss)).toMatchObject({ detail: 'payment_unavailable', kind: null });
-          pay08.answers.delete(held.paymentId);
-          expect(await recovery().visit(heldLoss)).toBe('opened');
-
+        /** Three lost direct purchases ready for their write-off, and what the database holds for them. */
+        const threeLosses = async () => {
           const ids: string[] = [];
           for (let i = 0; i < 3; i++) {
             const d = await directPurchase();
             ids.push(await loseAny(d.paymentId, d.amount));
             await agedLoss(ids[i]!);
           }
-          const written = async () => (await admin.query(`SELECT "disputeId" FROM financial_loss WHERE "disputeId" = ANY ($1::uuid[])`, [ids])).rows.map((x: Row) => x.disputeId as string).sort();
-          type Steps = Record<'recognizeChargebackLosses' | 'resolveOpen' | 'resolveChargebackReturned', (tally: never) => Promise<void>>;
+          const state = async () => Object.fromEntries((await admin.query(
+            `SELECT x.id, (SELECT count(*)::int FROM financial_loss f WHERE f."disputeId" = x.id) AS losses,
+                    (SELECT count(*)::int FROM loss_effect_attestation a WHERE a."disputeId" = x.id) AS attestations,
+                    (SELECT count(*)::int FROM outbox o JOIN financial_loss f ON f.id::text = o.payload->'resource'->>'id' WHERE f."disputeId" = x.id
+                       AND o.name = 'audit.financial_loss.recorded') AS audits
+               FROM unnest($1::uuid[]) AS x(id)`, [ids])).rows.map((x: Row) => [x.id as string, [x.losses, x.attestations, x.audits] as number[]])) as Record<string, number[]>;
+          return { ids, state };
+        };
+        const NONE = [0, 0, 0]; // no write-off, attestation or audit record
+        const ONCE = [1, 1, 1]; // exactly one of each
+        type Steps = Record<'recognizeChargebackLosses' | 'resolveOpen' | 'resolveChargebackReturned', (tally: never) => Promise<void>>;
+        /** Skews the read only INSIDE the write-off step (`discoverWaiting` uses the same reader earlier in the pass). */
+        const skewWriteOffs = (offsetOf: (disputeId: string) => number | null) => {
           const steps = ReconciliationService.prototype as unknown as Steps;
           const recognize = steps.recognizeChargebackLosses;
-          let recognizing = false; // `discoverWaiting` uses the same reader earlier in the pass: only the write-off step is skewed
-          const visited: string[] = [];
+          let recognizing = false;
           const spies = [
             vi.spyOn(steps, 'recognizeChargebackLosses').mockImplementation(async function (this: Steps, tally: never) {
               recognizing = true;
@@ -4427,31 +4429,92 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
                 recognizing = false;
               }
             }),
-            vi.spyOn(steps, 'resolveOpen'),
-            vi.spyOn(steps, 'resolveChargebackReturned'),
-            skewedCheck((id) => {
-              if (!recognizing || !ids.includes(id)) return null;
-              visited.push(id);
-              return visited.length === 1 ? -600_000 : null; // whichever of the three the worker reads first (its selection has no order)
-            }),
-          ] as const;
-          try {
-            await expect(reconciliation().drainOnce()).rejects.toMatchObject(stale);
-            expect(visited, 'the two later write-offs were never reached').toHaveLength(1);
-            expect(spies[1]).not.toHaveBeenCalled();
-            expect(spies[2]).not.toHaveBeenCalled();
-          } finally {
-            for (const spy of spies) spy.mockRestore();
-          }
-          expect(await written()).toEqual([]);
-          expect(await count(`SELECT count(*) AS n FROM loss_effect_attestation WHERE "disputeId" = ANY ($1::uuid[])`, [ids])).toBe(0);
-          expect(await waitingCase(heldLoss), 'still open: its step was skipped').toMatchObject({ kind: null });
+            skewedCheck((id) => (recognizing ? offsetOf(id) : null)),
+          ];
+          return { resolveOpen: vi.spyOn(steps, 'resolveOpen'), resolveChargebackReturned: vi.spyOn(steps, 'resolveChargebackReturned'),
+            restore() { for (const spy of [...spies, this.resolveOpen, this.resolveChargebackReturned]) spy.mockRestore(); } };
+        };
 
-          await reconciliation().drainOnce(); // a fresh read of each: all recover, once
-          expect(await written()).toEqual([...ids].sort());
-          expect(await waitingCase(heldLoss)).toMatchObject({ kind: 'effect_applied' });
+        it('T3 B-1b (R10-8 corrected): a stale write-off waits alone, logged as an error, while the others are written and cases resolve; it is refused again while stale, then written once', async () => {
+          // independent work: a waiting case whose effect now exists, so `resolveOpen` alone resolves it
+          const held = await assistedPaid();
+          pay08.answers.set(held.paymentId, 'down');
+          const heldLoss = await lose(held.paymentId, held.amount);
           await reconciliation().drainOnce();
-          expect(await written()).toEqual([...ids].sort());
+          expect(await waitingCase(heldLoss)).toMatchObject({ detail: 'payment_unavailable', kind: null });
+          pay08.answers.delete(held.paymentId);
+          expect(await recovery().visit(heldLoss)).toBe('opened');
+
+          const { ids, state } = await threeLosses();
+          const visited: string[] = [];
+          let staleId: string | undefined; // the FIRST of the three the worker reads (its selection has no order), so the other two always come after it
+          const errors = vi.spyOn((reconciliation() as unknown as { log: { error: (m: string) => void } }).log, 'error');
+          const run = skewWriteOffs((id) => {
+            if (!ids.includes(id)) return null;
+            visited.push(id);
+            staleId ??= id;
+            return id === staleId ? -600_000 : null;
+          });
+          try {
+            await reconciliation().drainOnce();
+            expect([...visited].sort()).toEqual([...ids].sort());
+            expect(visited[0]).toBe(staleId);
+            const others = ids.filter((id) => id !== staleId);
+            const expected = { [staleId!]: NONE, [others[0]!]: ONCE, [others[1]!]: ONCE };
+            expect(await state()).toEqual(expected);
+            expect(run.resolveOpen).toHaveBeenCalledTimes(1);
+            expect(run.resolveChargebackReturned).toHaveBeenCalledTimes(1);
+            expect(await waitingCase(heldLoss), 'independent case resolution ran').toMatchObject({ kind: 'effect_applied' });
+            const reported = () => errors.mock.calls.map((c) => c[0]).filter((m) => m.includes(`dispute=${staleId} reason=attestation_stale`)).length;
+            expect(reported(), 'the refusal is never silent').toBe(1);
+
+            await reconciliation().drainOnce(); // still stale: retried, refused and reported again; nothing else changes
+            expect(visited.slice(3), 'only the pending loss is read again').toEqual([staleId]);
+            expect(await state()).toEqual(expected);
+            expect(reported()).toBe(2);
+          } finally {
+            run.restore();
+            errors.mockRestore();
+          }
+          const all = Object.fromEntries(ids.map((id) => [id, ONCE]));
+          await reconciliation().drainOnce(); // a fresh read: written exactly once
+          expect(await state()).toEqual(all);
+          await Promise.all([reconciliation().drainOnce(), reconciliation().drainOnce()]);
+          expect(await state(), 'later passes add nothing').toEqual(all);
+        });
+
+        it('T3 B-1b: ONLY the freshness refusal is isolated; an uncleared failed relay and an audit failure still end the pass, with nothing recorded for that loss', async () => {
+          const d = await directPurchase();
+          const r = await failedRelay(d.paymentId);
+          const disputeId = await loseAny(d.paymentId, d.amount);
+          const recorded = () => count(`SELECT (SELECT count(*) FROM financial_loss WHERE "disputeId" = $1) + (SELECT count(*) FROM loss_effect_attestation WHERE "disputeId" = $1) AS n`, [disputeId]);
+          // LABELLED TEST AID: a faulty reader that forgets the failed relay; the database's OTHER attestation refusal
+          const original = (RefundEvidenceReader.prototype as unknown as { check: (id: string) => ReturnType<RefundEvidenceReader['check']> }).check;
+          const faulty = vi.spyOn(RefundEvidenceReader.prototype, 'check').mockImplementation(async function (this: RefundEvidenceReader, id: string) {
+            const verdict = await original.call(this, id);
+            return id === disputeId && verdict.clean ? { ...verdict, clearedByRead: verdict.clearedByRead.filter((x) => x !== r.attemptId) } : verdict;
+          });
+          try {
+            await expect(reconciliation().drainOnce()).rejects.toMatchObject({ constraint: 'loss_effect_attestation_relays' });
+          } finally {
+            faulty.mockRestore();
+          }
+          expect(await recorded()).toBe(0);
+          // an audit failure AFTER the write-off insert: the whole transaction rolls back and the failure is not hidden
+          const audit = (reconciliation() as unknown as { audit: { record: (...a: unknown[]) => Promise<unknown> } }).audit;
+          const record = audit.record.bind(audit);
+          const failing = vi.spyOn(audit, 'record').mockImplementation(async (...a: unknown[]) => {
+            if (a[1] === 'financial_loss.recorded') throw new Error('injected audit failure');
+            return record(...a);
+          });
+          try {
+            await expect(reconciliation().drainOnce()).rejects.toThrow('injected audit failure');
+          } finally {
+            failing.mockRestore();
+          }
+          expect(await recorded()).toBe(0);
+          await reconciliation().drainOnce();
+          expect(await recorded(), 'one write-off and its attestation').toBe(2);
         });
 
         it('T4 PostgreSQL 16: a deferred check normally runs at COMMIT, but SET CONSTRAINTS IMMEDIATE runs it early and COMMIT does not run it again (scratch schema only)', async () => {
