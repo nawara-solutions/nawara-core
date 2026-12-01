@@ -462,6 +462,28 @@ Migration `0059` replaces four functions created by 0055 and leaves 0055's file 
 - **Unchanged:** every eligibility, attestation, refusal, retry, hold, amount and allocation rule, and Option A. A competing write-off pass that loses
   the race may still commit an unused attestation (its insert is `ON CONFLICT DO NOTHING`), as before.
 
+### 4h. R3-F2 M4a: reliance evidence of a financial-effect attestation (implemented, development and simulation only; EVIDENCE ONLY)
+
+The Owner's GO of 2026-12-01 (design Revision 13). Option A stays in force; Option B is not enforced; D4, D5 and D7 stay open. Migration `0060`.
+
+- **What is recorded:** for each relay an effect's attestation cleared, one append-only `loss_effect_reliance` row stating what the SAME PAY-08 answer
+  said: the evidence state, finality, basis and certificate identity, version, expiry and status, how it was stated (`stated`, `absent`, `malformed`,
+  `missing`), and the read's start (Billing's database clock). The scope (loss, effect, payment, Company) and the `finality` are derived by the
+  database, never supplied: `certified_final` only when Payment stated it with the `certified` basis, the `none` state and an in-force certificate not
+  expired when the read began; `not_final` only with a stated non-certified basis; anything else is `unknown`. Missing evidence is never certified.
+- **Versions:** `loss_effect_attestation."evidenceVersion"` (default 1). Version 1 is every attestation an OLDER Billing writes (and every one before
+  0060): `legacy_unrecorded`, with no rows, and nothing is ever fabricated for it. The new writers write version 2 and, in the same transaction, one
+  row per relay the database derived as cleared (`clearRelays`). A version 2 attestation with no cleared relay is `recorded` with no rows: the read
+  showed no failed relay on the movement. `billing_loss_effect_reliance_status` states `recorded`, `legacy_unrecorded` or `incomplete` (only possible if
+  the commit check were bypassed).
+- **Atomicity:** the rows are written in the effect's transaction; a row that cannot be saved throws, and a version 2 attestation cannot commit without
+  its complete rows (a deferred check at COMMIT), so the effect rolls back with them and is retried on a later pass as any other failure (it is not a
+  freshness refusal, so B-1b does not isolate it). A relay Billing's mirror does not hold as failed is not in `clearRelays` and gets no row.
+- **Coexistence:** older Billing writers keep inserting version 1 attestations and their effects commit exactly as before; new writers insert version
+  2. Rollout: the migration first, then Billing.
+- **Unchanged:** no decision, guard, worker selection or database function other than the three reliance functions reads the rows; Option A's
+  gate stays the `none` evidence state; eligibility, amounts, retries, holds and allocation are unchanged.
+
 ## 5. Provider certification requirements (Q3)
 
 A `provider`-scope certificate is added only by a reviewed PR that the Owner merges, with:

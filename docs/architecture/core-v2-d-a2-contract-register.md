@@ -1682,6 +1682,11 @@ start comes from Billing's database clock, one payment lock serializes the two m
 again at the effect guard after its locks (refusal `loss_effect_attestation_stale`). No route, event, audit action, field or eligibility rule changes.
 Design: `core-v2-d-r1-refund-finality.md` §4g.
 
+**R3-F2 M4a reliance evidence (dated note, 2026-12-01; the Owner's M4a GO; evidence only).** Billing migration `0060`: Billing keeps, from the same
+PAY-08 answer it already reads (`failedAttemptEvidence` `finality`, `finalityBasis`, `certificate`; no new Payment field), one append-only reliance row
+per relay an effect's attestation cleared, written with the effect (version 2 attestations; older writers' version 1 attestations stay
+`legacy_unrecorded`). No route, event, audit action or eligibility rule changes; no decision reads the rows. Design: `core-v2-d-r1-refund-finality.md` §4h.
+
 **D-R1E Payment recovery authority (dated note, 2026-11-28; the Owner's urgent post-merge direction; DEVELOPMENT AND SIMULATION ONLY; AUTHORITY
 ONLY; pending the Owner's merge review).** Payment migration `0040`. No route, event, audit action, error code or financial rule changes.
 - Recovery of stored dispatch answers runs only as the separate `payment_refund_recovery` database role in a separate process (`npm run

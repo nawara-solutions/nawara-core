@@ -227,7 +227,13 @@ describe('HttpPaymentRefundClient.refunds: refund evidence (Core V2 S0-C14 item 
     const older = await read({ attempts: [], authorizations: [], unallocatedFacts: [],
       refusals: [{ refundAttemptId: ATTEMPT2, refundCaseId: CASE, code: 'refund_in_progress', refusedAt: '2026-11-28T00:00:00.000Z' }],
       failedAttemptEvidence: [{ refundAttemptId: ATTEMPT, state: 'none' }] });
-    expect(newer).toEqual(older); // byte-for-byte the same parsed view: no decision of this Billing can see the new fields
+    // every DECISION field is the same parsed view: no decision of this Billing can see the new fields. Core V2 R3-F2 M4a: only the separate evidence
+    // projection `relianceEvidence` (never read by a decision) carries the finality, so the effect writers can record what an effect relied on
+    const { relianceEvidence: newerEvidence, ...newerDecision } = newer!;
+    const { relianceEvidence: olderEvidence, ...olderDecision } = older!;
+    expect(newerDecision).toEqual(olderDecision);
+    expect(newerEvidence).toEqual({ kind: 'answered', entries: [{ refundAttemptId: ATTEMPT, finality: 'certified_final', finalityBasis: 'certified', certificate: 'not_stated' }] });
+    expect(olderEvidence).toEqual({ kind: 'answered', entries: [{ refundAttemptId: ATTEMPT, finality: 'unknown', finalityBasis: null, certificate: 'not_stated' }] });
     expect(newer!.refusals).toEqual([{ refundAttemptId: ATTEMPT2, code: 'refund_in_progress' }]);
     expect(newer!.failedAttemptEvidence).toEqual([{ refundAttemptId: ATTEMPT, state: 'none' }]);
     // a refusal with detail is still the same refusal for the relay, and an absent detail is the same too

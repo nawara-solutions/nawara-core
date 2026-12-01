@@ -126,6 +126,11 @@ export interface PaymentRefunds {
    * of the movement as not clean. Parsed on its own: a bad field never turns the rest of the answer unavailable.
    */
   failedAttemptEvidence?: FailedAttemptEvidence[] | 'malformed' | null;
+  /**
+   * Core V2 R3-F2 M4a (EVIDENCE ONLY; no decision reads it): the SAME answer's finality statements, parsed on their own (never throwing), so the effect
+   * writers can record what the effect relied on. `judgeRefundEvidence` and every other judgement never look at it.
+   */
+  relianceEvidence?: FailedAttemptFinalityRead;
 }
 
 export const FAILED_ATTEMPT_EVIDENCE_STATES = ['unmatched_fact', 'notification_pending', 'none', 'unknown'] as const;
@@ -341,7 +346,8 @@ export class HttpPaymentRefundClient implements PaymentRefundClient {
       });
     }
     return { attempts: attempts as RefundAttemptSnapshot[], refusals, authorizations, unallocatedFacts, observationConflicts: parseObservationConflicts(r.body.observationConflicts),
-      failedAttemptEvidence: parseFailedAttemptEvidence(r.body.failedAttemptEvidence) };
+      failedAttemptEvidence: parseFailedAttemptEvidence(r.body.failedAttemptEvidence),
+      relianceEvidence: parseFailedAttemptFinality(r.body.failedAttemptEvidence) }; // Core V2 R3-F2 M4a: evidence only
   }
 }
 

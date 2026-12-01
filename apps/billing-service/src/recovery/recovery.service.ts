@@ -21,6 +21,7 @@ import { captureLossOf, recordCaptureLoss } from '../refunds/dispute-loss.servic
 import { FinancialWorkerGate } from '../refunds/financial-safety.js';
 import { FRESHNESS_REFUSAL, FreshnessRefusalRecorder } from '../refunds/freshness-refusal-recorder.js';
 import { RefundEvidenceReader, type RefundEvidenceDecision } from '../refunds/refund-evidence.js';
+import { recordReliance } from '../refunds/reliance-evidence.js';
 
 /** The worker's system identity (Audit catalog: `recovery_obligation.opened`). */
 export const RECOVERY_WORKER = 'recovery_worker';
@@ -197,8 +198,10 @@ export class RecoveryService {
         return 'review' as const;
       }
       // Core V2 R3: this transaction's attestation of the clean read; the database refuses the obligation without it, or beside a risk marker
-      await q.query(`INSERT INTO loss_effect_attestation ("disputeId", effect, "clearedByRead", "paymentReadStartedAt") VALUES ($1, 'recovery_obligation', $2, $3)`,
-        [disputeId, clean!.clearedByRead, clean!.readStartedAt]); // `clean` is set: the refusal above is the ONE gate (no reason means a clean read)
+      const attestation = (await q.query<{ id: string; clearRelays: string[] }>(
+        `INSERT INTO loss_effect_attestation ("disputeId", effect, "clearedByRead", "paymentReadStartedAt", "evidenceVersion") VALUES ($1, 'recovery_obligation', $2, $3, 2) RETURNING id, "clearRelays"`,
+        [disputeId, clean!.clearedByRead, clean!.readStartedAt])).rows[0]!; // `clean` is set: the refusal above is the ONE gate (no reason means a clean read)
+      await recordReliance(q, attestation, clean!.reliance); // Core V2 R3-F2 M4a: evidence of what the obligation relied on, or nothing at all
       const o = (await q.query<{ id: string }>(
         `INSERT INTO recovery_obligation ("disputeId", "assistanceRequestId", "purchaseId", "organizationId", "companyId", "platformId", "baseAmount", currency)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,

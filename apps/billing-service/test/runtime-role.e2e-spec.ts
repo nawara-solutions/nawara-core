@@ -142,6 +142,7 @@ describeWithEnv('runtime database role: the service runs as a non-owner, DML-onl
         capture_loss_cap: ['INSERT', 'SELECT'], // Core V2 S0-C10 (0049): append-only for the runtime role
         recovery_restriction_suspension_event: ['INSERT', 'SELECT'], // Core V2 S0-C14 (0050): append-only suspension evidence
         loss_effect_freshness_refusal: ['INSERT', 'SELECT'], // Core V2 R3-F2 B-1c (0058): append-only observations
+        loss_effect_reliance: ['INSERT', 'SELECT'], // Core V2 R3-F2 M4a (0060): append-only reliance evidence
       };
       for (const [table, privileges] of Object.entries(expected)) {
         const grants = await owner.query(`SELECT privilege_type FROM information_schema.role_table_grants WHERE grantee = $1 AND table_name = $2 ORDER BY 1`, [appRole, table]);
@@ -337,6 +338,11 @@ describeWithEnv('runtime database role: the service runs as a non-owner, DML-onl
         'ALTER TABLE loss_effect_freshness_refusal DISABLE TRIGGER loss_effect_freshness_refusal_05_guard',
         'ALTER TABLE loss_effect_freshness_refusal DISABLE TRIGGER loss_effect_freshness_refusal_10_append_only',
         'TRUNCATE loss_effect_freshness_refusal',
+        // Core V2 R3-F2 M4a (migration 0060): nor switch off the reliance guards, erase reliance evidence or skip the completeness check at COMMIT
+        'ALTER TABLE loss_effect_reliance DISABLE TRIGGER loss_effect_reliance_05_guard',
+        'ALTER TABLE loss_effect_reliance DISABLE TRIGGER loss_effect_reliance_10_append_only',
+        'ALTER TABLE loss_effect_attestation DISABLE TRIGGER loss_effect_attestation_20_reliance',
+        'TRUNCATE loss_effect_reliance',
         'CREATE OR REPLACE FUNCTION billing_loss_effect_freshness_refusal_guard() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$',
         'ALTER TABLE currency DROP CONSTRAINT currency_pkey CASCADE',
         'SET session_replication_role = replica',

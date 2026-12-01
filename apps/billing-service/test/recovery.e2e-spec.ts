@@ -5185,6 +5185,264 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
         });
       });
 
+      // ─── Core V2 R3-F2 M4a (migration 0060): versioned reliance evidence of an effect's attestation (evidence only; no decision reads it) ───
+      describe('R3-F2 M4a reliance evidence (what an applied effect relied on, from the same PAY-08 answer)', () => {
+        const IN_FORCE = { id: 'simulation-refund-failure-finality', version: 1, expiresAt: null, status: 'in_force' as const };
+        type Entry = { finality: 'certified_final' | 'not_final' | 'unknown'; finalityBasis: string | null; certificate: unknown };
+        const certified: Entry = { finality: 'certified_final', finalityBasis: 'certified', certificate: IN_FORCE };
+        /** Payment's PAY-08 answer: every relay failed with evidence `none`, and the finality projection (`undefined`: an older Payment states none). */
+        const answer = (paymentId: string, relays: string[], finality: Record<string, Entry> | 'malformed' | 'absent' | undefined) => {
+          const relianceEvidence = finality === undefined ? undefined : finality === 'malformed' ? { kind: 'malformed' as const } : finality === 'absent' ? { kind: 'finality_absent' as const }
+            : { kind: 'answered' as const, entries: Object.entries(finality).map(([refundAttemptId, e]) => ({ refundAttemptId, ...e })) };
+          pay08.answers.set(paymentId, { attempts: relays.map((id) => ({ refundAttemptId: id, status: 'failed' as const, approvedBy: { userId: U.owner } })), refusals: [],
+            authorizations: [], unallocatedFacts: [], failedAttemptEvidence: relays.map((id) => ({ refundAttemptId: id, state: 'none' as const })),
+            ...(relianceEvidence ? { relianceEvidence } : {}) } as PaymentRefunds);
+        };
+        const attestationsOf = async (disputeId: string) => (await admin.query(
+          `SELECT a.id, a."evidenceVersion" AS version, a."clearRelays", billing_loss_effect_reliance_status(a.id) AS status FROM loss_effect_attestation a WHERE a."disputeId" = $1 ORDER BY a."recordedAt"`,
+          [disputeId])).rows as Row[];
+        const relianceOf = async (disputeId: string) => (await admin.query(
+          `SELECT r."relayId", r.effect, r."paymentId", r."companyId", r.answer, r."evidenceState", r."statedFinality", r."finalityBasis", r."certificateStatement",
+                  r."certificateId", r."certificateVersion", r."certificateExpiresAt", r."certificateStatus", r.finality, r.source,
+                  r."paymentReadStartedAt" = a."paymentReadStartedAt" AS "sameRead"
+             FROM loss_effect_reliance r JOIN loss_effect_attestation a ON a.id = r."attestationId" WHERE r."disputeId" = $1 ORDER BY r."relayId"`, [disputeId])).rows as Row[];
+        const lossOfDispute = (disputeId: string) => one(`SELECT amount::int AS amount, kind FROM financial_loss WHERE "disputeId" = $1`, [disputeId]);
+        const recordedFor = (relayId: string, paymentId: string, over: Row) => ({ relayId, paymentId, companyId: COMPANY, answer: 'stated', evidenceState: 'none', source: 'payment_pay08',
+          sameRead: true, certificateExpiresAt: null, ...over });
+
+        it('direct write-off: one recorded row per cleared relay, scope derived (payment, Company), the same read, certified only when complete; the write-off is exactly as before', async () => {
+          const d = await directPurchase();
+          const r = await failedRelay(d.paymentId);
+          answer(d.paymentId, [r.attemptId], { [r.attemptId]: certified });
+          const disputeId = await loseAny(d.paymentId, d.amount);
+          await reconciliation().drainOnce();
+          expect(await lossOfDispute(disputeId)).toEqual({ amount: d.amount, kind: 'direct_chargeback_write_off' });
+          expect(await attestationsOf(disputeId)).toEqual([expect.objectContaining({ version: 2, clearRelays: [r.attemptId], status: 'recorded' })]);
+          expect(await relianceOf(disputeId)).toEqual([recordedFor(r.attemptId, d.paymentId, { effect: 'direct_chargeback_write_off', statedFinality: 'certified_final',
+            finalityBasis: 'certified', certificateStatement: 'stated', certificateId: IN_FORCE.id, certificateVersion: 1, certificateStatus: 'in_force', finality: 'certified_final' })]);
+        });
+
+        it('assisted obligation and several failed relays: one row each, each stated as Payment stated it (certified, revoked, expired); the obligation opens exactly as before', async () => {
+          const a = await assistedPaid();
+          const r1 = await failedRelay(a.paymentId);
+          await send(request(server()).post(`/billing/admin/refund-cases/${r1.caseId}/authorizations`), 'owner-tok', key()).send({ receiptSecret: randomBytes(32).toString('base64url') }).expect(201);
+          const r2 = (await one(`SELECT id FROM refund_authorization_relay WHERE "refundCaseId" = $1 AND id <> $2`, [r1.caseId, r1.attemptId])).id as string;
+          answer(a.paymentId, [r1.attemptId, r2], undefined);
+          await reconcileRelay(r2);
+          const past = '2020-01-01T00:00:00.000Z';
+          answer(a.paymentId, [r1.attemptId, r2], {
+            [r1.attemptId]: { finality: 'not_final', finalityBasis: 'certificate_not_in_force', certificate: { ...IN_FORCE, status: 'revoked' } },
+            [r2]: { ...certified, certificate: { ...IN_FORCE, expiresAt: past } } }); // stated in force, but expired before the read began: never certified
+          const disputeId = await lose(a.paymentId, a.amount);
+          expect(await recovery().visit(disputeId)).toBe('opened');
+          expect(await obligationOf(disputeId)).toMatchObject({ status: 'open', base: 6100 });
+          expect(await attestationsOf(disputeId)).toEqual([expect.objectContaining({ version: 2, status: 'recorded' })]);
+          const rows = await relianceOf(disputeId);
+          expect(rows.map((x) => [x.relayId, x.effect, x.statedFinality, x.certificateStatus, x.finality])).toEqual([[r1.attemptId, 'recovery_obligation', 'not_final', 'revoked', 'not_final'],
+            [r2, 'recovery_obligation', 'certified_final', 'in_force', 'unknown']].sort((x, y) => (x[0]! < y[0]! ? -1 : 1)));
+          expect(rows.find((x) => x.relayId === r2)!.certificateExpiresAt.toISOString()).toBe(past);
+        });
+
+        it('unknown and inconsistent Payment evidence: absent, malformed, missing, contradictory and an unusable certificate are recorded as such, never certified; every effect still applies (Option A)', async () => {
+          const cases: [string, (relay: string) => Record<string, Entry> | 'malformed' | 'absent' | undefined, Row][] = [
+            ['older Payment (no projection)', () => undefined, { answer: 'absent', statedFinality: null, certificateStatement: 'absent', finality: 'unknown' }],
+            ['no finality list', () => 'absent', { answer: 'absent', certificateStatement: 'absent', finality: 'unknown' }],
+            ['malformed list', () => 'malformed', { answer: 'malformed', certificateStatement: 'absent', finality: 'unknown' }],
+            ['relay missing from the list', () => ({ [randomUUID()]: certified }), { answer: 'missing', certificateStatement: 'absent', finality: 'unknown' }],
+            ['unknown finality', (x) => ({ [x]: { finality: 'unknown', finalityBasis: null, certificate: 'not_stated' } }), { answer: 'stated', statedFinality: 'unknown', certificateStatement: 'not_stated', finality: 'unknown' }],
+            ['certified without a certificate (older Payment)', (x) => ({ [x]: { ...certified, certificate: 'not_stated' } }), { statedFinality: 'certified_final', certificateStatement: 'not_stated', finality: 'unknown' }],
+            ['certified with an unusable certificate', (x) => ({ [x]: { ...certified, certificate: 'malformed' } }), { statedFinality: 'certified_final', certificateStatement: 'malformed', finality: 'unknown' }],
+            ['certified beside a revoked certificate', (x) => ({ [x]: { ...certified, certificate: { ...IN_FORCE, status: 'revoked' } } }), { statedFinality: 'certified_final', certificateStatus: 'revoked', finality: 'unknown' }],
+            ['certified with no certificate', (x) => ({ [x]: { ...certified, certificate: null } }), { certificateStatement: 'none', finality: 'unknown' }],
+          ];
+          for (const [label, finality, expected] of cases) {
+            const d = await directPurchase();
+            const r = await failedRelay(d.paymentId);
+            answer(d.paymentId, [r.attemptId], finality(r.attemptId));
+            const disputeId = await loseAny(d.paymentId, d.amount);
+            await reconciliation().drainOnce();
+            expect(await lossOfDispute(disputeId), label).toEqual({ amount: d.amount, kind: 'direct_chargeback_write_off' });
+            expect(await relianceOf(disputeId), label).toEqual([expect.objectContaining({ relayId: r.attemptId, ...expected })]);
+          }
+        });
+
+        it('no failed refund relay: a version 2 attestation with no rows is `recorded` (nothing to rely on); a legacy one stays `legacy_unrecorded`', async () => {
+          const d = await directPurchase();
+          answer(d.paymentId, [], { });
+          const disputeId = await loseAny(d.paymentId, d.amount);
+          await reconciliation().drainOnce();
+          expect(await lossOfDispute(disputeId)).toEqual({ amount: d.amount, kind: 'direct_chargeback_write_off' });
+          expect(await attestationsOf(disputeId)).toEqual([expect.objectContaining({ version: 2, clearRelays: [], status: 'recorded' })]);
+          expect(await relianceOf(disputeId)).toEqual([]);
+        });
+
+        it('older Billing writers: an attestation without the version is version 1, commits its effect with no rows and is `legacy_unrecorded`; nothing is ever fabricated for it', async () => {
+          const p = await assistedPaid();
+          const r = await failedRelay(p.paymentId);
+          const disputeId = await lose(p.paymentId, p.amount);
+          const o = await obligationSql(p, disputeId);
+          const app = await asApp();
+          try {
+            await tx(app, async () => {
+              await app.query(attestSql, [disputeId, 'recovery_obligation', [r.attemptId]]); // exactly the pre-M4a insert
+              await app.query(o.sql, o.params);
+            });
+          } finally {
+            app.release(true);
+          }
+          expect(await attestationsOf(disputeId)).toEqual([expect.objectContaining({ version: 1, clearRelays: [r.attemptId], status: 'legacy_unrecorded' })]);
+          expect(await relianceOf(disputeId)).toEqual([]);
+        });
+
+        it('atomic: a reliance row that cannot be saved rolls back the attestation and the effect on BOTH paths; nothing partial remains; a later pass writes all of it once', async () => {
+          const d = await directPurchase();
+          const rd = await failedRelay(d.paymentId);
+          answer(d.paymentId, [rd.attemptId], { [rd.attemptId]: certified });
+          const direct = await loseAny(d.paymentId, d.amount);
+          const a = await assistedPaid();
+          const ra = await failedRelay(a.paymentId);
+          answer(a.paymentId, [ra.attemptId], { [ra.attemptId]: certified });
+          const assisted = await lose(a.paymentId, a.amount);
+          const nothing = async (id: string) => count(`SELECT (SELECT count(*) FROM financial_loss WHERE "disputeId" = $1) + (SELECT count(*) FROM recovery_obligation WHERE "disputeId" = $1)
+            + (SELECT count(*) FROM loss_effect_attestation WHERE "disputeId" = $1) + (SELECT count(*) FROM loss_effect_reliance WHERE "disputeId" = $1) AS n`, [id]);
+          // LABELLED FIXTURE: every reliance insert fails (always dropped)
+          await admin.query(`CREATE FUNCTION m4a_inject() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected reliance failure'; END $$`);
+          await admin.query(`CREATE TRIGGER zz_m4a_inject BEFORE INSERT ON loss_effect_reliance FOR EACH ROW EXECUTE FUNCTION m4a_inject()`);
+          try {
+            await expect(reconciliation().drainOnce(), 'not a freshness refusal: the pass ends, as for any other failure').rejects.toThrow('injected reliance failure');
+            await expect(recovery().visit(assisted)).rejects.toThrow('injected reliance failure');
+          } finally {
+            await admin.query('DROP TRIGGER zz_m4a_inject ON loss_effect_reliance');
+            await admin.query('DROP FUNCTION m4a_inject()');
+          }
+          expect([await nothing(direct), await nothing(assisted)]).toEqual([0, 0]);
+          await reconciliation().drainOnce();
+          expect(await recovery().visit(assisted)).toBe('opened');
+          for (const id of [direct, assisted]) {
+            expect(await attestationsOf(id), id).toEqual([expect.objectContaining({ version: 2, status: 'recorded' })]);
+            expect(await relianceOf(id), id).toHaveLength(1);
+          }
+        });
+
+        it('database, as a non-superuser role: completeness at COMMIT, scope, transaction, payment and relay bound, nothing supplied, no duplicate, append-only; the effect never survives incomplete evidence', async () => {
+          const p = await assistedPaid();
+          const r = await failedRelay(p.paymentId);
+          const disputeId = await lose(p.paymentId, p.amount);
+          const o = await obligationSql(p, disputeId);
+          const other = await assistedPaid();
+          const ro = await failedRelay(other.paymentId);
+          // on a third payment: a failed relay the attestation clears, and a second relay of the SAME payment it does not (a new authorization: not failed)
+          const q = await assistedPaid();
+          const rq = await failedRelay(q.paymentId);
+          const qDispute = await lose(q.paymentId, q.amount);
+          await send(request(server()).post(`/billing/admin/refund-cases/${rq.caseId}/authorizations`), 'owner-tok', key()).send({ receiptSecret: randomBytes(32).toString('base64url') }).expect(201);
+          const live = (await one(`SELECT id FROM refund_authorization_relay WHERE "refundCaseId" = $1 AND id <> $2`, [rq.caseId, rq.attemptId])).id as string;
+          const v2 = `INSERT INTO loss_effect_attestation ("disputeId", effect, "clearedByRead", "paymentReadStartedAt", "evidenceVersion") VALUES ($1, 'recovery_obligation', $2, now(), 2) RETURNING id`;
+          const row = `INSERT INTO loss_effect_reliance ("attestationId", "relayId", answer, "certificateStatement") VALUES ($1, $2, 'absent', 'absent')`;
+          const app = await asApp();
+          try {
+            const refused = async (f: () => Promise<unknown>, expected: Row) => {
+              const e = await tx(app, async () => f()).then(() => null, (x: unknown) => x as Row);
+              expect(e).toMatchObject(expected);
+            };
+            // a version 2 attestation and its effect, WITHOUT the evidence: refused at COMMIT, the obligation with it
+            await refused(async () => { await app.query(v2, [disputeId, [r.attemptId]]); await app.query(o.sql, o.params); }, { constraint: 'loss_effect_reliance_incomplete' });
+            expect(await obligationOf(disputeId)).toBeUndefined();
+            // scope: another payment's relay, a relay of the same payment the attestation did not clear, a version 1 attestation, an EARLIER transaction's
+            await refused(async () => { const { id } = (await app.query(v2, [qDispute, [rq.attemptId]])).rows[0]; await app.query(row, [id, live]); }, { constraint: 'loss_effect_reliance_scope' });
+            await refused(async () => { const { id } = (await app.query(v2, [disputeId, [r.attemptId]])).rows[0]; await app.query(row, [id, ro.attemptId]); }, { constraint: 'loss_effect_reliance_scope' });
+            await refused(async () => { const { id } = (await app.query(`${attestSql} RETURNING id`, [disputeId, 'recovery_obligation', [r.attemptId]])).rows[0]; await app.query(row, [id, r.attemptId]); },
+              { constraint: 'loss_effect_reliance_scope' });
+            const earlier = await tx(app, async () => { const { id } = (await app.query(v2, [disputeId, [r.attemptId]])).rows[0]; await app.query(row, [id, r.attemptId]); return id as string; });
+            await refused(() => app.query(row, [earlier, r.attemptId]), { constraint: 'loss_effect_reliance_scope' }); // its transaction is over: refused before the key is even compared
+            // nothing derived may be supplied: scope, read time, finality; and a fabricated certified_final is never accepted
+            for (const [column, value] of [['"companyId"', OTHER_COMPANY], ['"paymentId"', other.paymentId], ['finality', 'certified_final'], ['"paymentReadStartedAt"', 'now()']]) {
+              await refused(async () => {
+                const { id } = (await app.query(v2, [disputeId, [r.attemptId]])).rows[0];
+                await app.query(`INSERT INTO loss_effect_reliance ("attestationId", "relayId", answer, "certificateStatement", ${column}) VALUES ($1, $2, 'absent', 'absent', ${value === 'now()' ? 'now()' : `'${value}'`})`, [id, r.attemptId]);
+              }, { constraint: 'loss_effect_reliance_supplied' });
+            }
+            await refused(async () => {
+              const { id } = (await app.query(v2, [disputeId, [r.attemptId]])).rows[0];
+              await app.query(`INSERT INTO loss_effect_reliance ("attestationId", "relayId", answer, "statedFinality", "finalityBasis", "certificateStatement") VALUES ($1, $2, 'absent', 'certified_final', 'certified', 'absent')`, [id, r.attemptId]);
+            }, { constraint: 'loss_effect_reliance_shape' }); // a certified claim without an answer
+            // a complete one: the effect commits with exactly one row; the same row twice is refused
+            await refused(async () => { const { id } = (await app.query(v2, [disputeId, [r.attemptId]])).rows[0]; await app.query(row, [id, r.attemptId]); await app.query(row, [id, r.attemptId]); }, { code: '23505' });
+            await tx(app, async () => { const { id } = (await app.query(v2, [disputeId, [r.attemptId]])).rows[0]; await app.query(row, [id, r.attemptId]); await app.query(o.sql, o.params); });
+            expect(await obligationOf(disputeId)).toMatchObject({ status: 'open' });
+            const rows = await relianceOf(disputeId);
+            expect(rows.filter((x) => x.relayId === r.attemptId).every((x) => x.finality === 'unknown' && x.companyId === COMPANY && x.paymentId === p.paymentId)).toBe(true);
+            for (const stmt of ['UPDATE loss_effect_reliance SET finality = \'certified_final\'', 'DELETE FROM loss_effect_reliance']) {
+              const e = await tx(app, () => app.query(stmt)).then(() => null, (x: unknown) => x as Row);
+              expect(e?.code, stmt).toBe('23514');
+            }
+            const t1 = await tx(app, () => app.query('TRUNCATE loss_effect_reliance')).then(() => null, (x: unknown) => x as Row);
+            expect(t1?.code).toBe('42501');
+          } finally {
+            app.release(true);
+          }
+          expect(await recovery().visit(disputeId)).toBe('already');
+          expect(await recovery().visit((await lose(other.paymentId, other.amount)))).toBe('opened'); // nothing left behind
+        });
+
+        it('Billing\'s mirror and Payment disagree: a relay Payment states failed but Billing holds in another terminal state is not one the database cleared; it gets no row, the effect applies as before', async () => {
+          const d = await directPurchase();
+          const r = await relayed(d.paymentId);
+          // LABELLED FIXTURE (triggers off): Billing's mirror holds the relay as expired while Payment states it failed (a disagreement no rule resolves here)
+          await backdate(r.attemptId, `UPDATE refund_authorization_relay SET "attemptStatus" = 'authorization_expired', "statusAt" = now() WHERE id = $1`);
+          answer(d.paymentId, [r.attemptId], { [r.attemptId]: certified });
+          const disputeId = await loseAny(d.paymentId, d.amount);
+          await reconciliation().drainOnce();
+          expect(await lossOfDispute(disputeId)).toEqual({ amount: d.amount, kind: 'direct_chargeback_write_off' });
+          expect(await attestationsOf(disputeId)).toEqual([expect.objectContaining({ version: 2, clearRelays: [], status: 'recorded' })]);
+          expect(await relianceOf(disputeId)).toEqual([]);
+        });
+
+        it('retry and competing workers: every committed attestation is `recorded`, rows are unique per attestation and relay, and each effect exists once', async () => {
+          const ds = [];
+          for (let i = 0; i < 2; i++) {
+            const d = await directPurchase();
+            const r = await failedRelay(d.paymentId);
+            answer(d.paymentId, [r.attemptId], { [r.attemptId]: certified });
+            ds.push({ disputeId: await loseAny(d.paymentId, d.amount), relay: r.attemptId });
+          }
+          const as = [];
+          for (let i = 0; i < 2; i++) {
+            const a = await assistedPaid();
+            const r = await failedRelay(a.paymentId);
+            answer(a.paymentId, [r.attemptId], { [r.attemptId]: certified });
+            as.push({ disputeId: await lose(a.paymentId, a.amount), relay: r.attemptId });
+          }
+          type Recognize = { recognizeChargebackLosses: (tally: { opened: number; losses: number }) => Promise<void> };
+          const recognize = () => (reconciliation() as unknown as Recognize).recognizeChargebackLosses({ opened: 0, losses: 0 }); // LABELLED TEST AID: past the per-instance flag
+          const results = await Promise.allSettled([recognize(), recognize(), ...as.flatMap((x) => [recovery().visit(x.disputeId), recovery().visit(x.disputeId)])]);
+          expect(results.filter((x) => x.status === 'rejected').map((x) => String((x as PromiseRejectedResult).reason))).toEqual([]);
+          for (const x of [...ds, ...as]) {
+            const atts = await attestationsOf(x.disputeId);
+            expect(atts.length, x.disputeId).toBeGreaterThanOrEqual(1);
+            expect(atts.every((t) => t.version === 2 && t.status === 'recorded'), x.disputeId).toBe(true);
+            expect(await count(`SELECT count(*) AS n FROM loss_effect_reliance WHERE "disputeId" = $1`, [x.disputeId])).toBe(atts.length); // one per attestation (one relay)
+            expect(await count(`SELECT (SELECT count(*) FROM financial_loss WHERE "disputeId" = $1) + (SELECT count(*) FROM recovery_obligation WHERE "disputeId" = $1) AS n`, [x.disputeId])).toBe(1);
+          }
+          expect(await count(`SELECT count(*) AS n FROM (SELECT "attestationId", "relayId" FROM loss_effect_reliance GROUP BY 1, 2 HAVING count(*) > 1) d`)).toBe(0);
+        });
+
+        it('isolation: no decision path reads the evidence (source and database catalog); only the writers carry it', async () => {
+          const src = fileURLToPath(new URL('../src', import.meta.url));
+          const using = (needle: RegExp) => (readdirSync(src, { recursive: true }) as string[])
+            .filter((f) => f.endsWith('.ts') && !f.endsWith('.spec.ts') && needle.test(readFileSync(join(src, f), 'utf8'))).sort();
+          expect(using(/relianceEvidence/)).toEqual(['refunds/payment-refund-client.ts', 'refunds/refund-evidence.ts']);
+          expect(using(/loss_effect_reliance/)).toEqual(['refunds/reliance-evidence.ts']);
+          expect(using(/recordReliance|RelianceStatement/)).toEqual(['reconciliation/reconciliation.service.ts', 'recovery/recovery.service.ts', 'refunds/refund-evidence.ts', 'refunds/reliance-evidence.ts']);
+          const judge = readFileSync(join(src, 'refunds/refund-evidence.ts'), 'utf8');
+          const body = judge.slice(judge.indexOf('export function judgeRefundEvidence'), judge.indexOf('export async function recordFailureEvidence'));
+          expect(body).not.toMatch(/reliance|finality|certificate/i);
+          expect(readFileSync(join(src, 'refunds/reliance-evidence.ts'), 'utf8')).not.toMatch(/\bSELECT\b|RETURNING/); // write-only
+          expect((await admin.query(`SELECT proname FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND prosrc LIKE '%loss_effect_reliance%' ORDER BY 1`)).rows.map((x: Row) => x.proname))
+            .toEqual(['billing_loss_effect_reliance_commit_check', 'billing_loss_effect_reliance_guard', 'billing_loss_effect_reliance_status']);
+        });
+      });
+
       // ─── Core V2 R3-F2 B-1c (migration 0058): durable, observation-only history of freshness refusals ───
       describe('R3-F2 B-1c freshness-refusal history (observation only)', () => {
         const TABLE = 'loss_effect_freshness_refusal';
