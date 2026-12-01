@@ -1,6 +1,7 @@
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { DbService, type Queryable } from '@nawara/service-kit';
 import { PAYMENT_REFUND_CLIENT, type AttemptStatus, type FailedAttemptEvidence, type PaymentRefundClient, type PaymentRefunds } from './payment-refund-client.js';
+import { relianceStatements, type RelianceStatement } from './reliance-evidence.js';
 
 /**
  * Core V2 S0-C14 items 5 and 6 (register BIL-28 H, BIL-34 H): whether a verified loss's automatic effect (a recovery obligation or a direct
@@ -34,7 +35,7 @@ export type RefundEvidenceReason =
 export type RefundEvidenceVerdict = { clean: true } | { clean: false; reason: RefundEvidenceReason };
 
 /** One decision's evidence: the verdict and, when clean, what the effect's attestation records (Core V2 R3: when the read started, which failed relays it cleared). */
-export type RefundEvidenceDecision = { clean: true; readStartedAt: Date; clearedByRead: string[] } | { clean: false; reason: RefundEvidenceReason };
+export type RefundEvidenceDecision = { clean: true; readStartedAt: Date; clearedByRead: string[]; reliance: RelianceStatement[] } | { clean: false; reason: RefundEvidenceReason };
 
 /** Core V2 R3: the risk states Billing records durably as a marker. */
 export const FAILURE_EVIDENCE_RISK = new Set(['unmatched_fact', 'notification_pending']);
@@ -159,7 +160,8 @@ export class RefundEvidenceReader {
     const clearedByRead = failedOnMovement(read!, relays);
     const localFailed = (await this.db.query<{ ids: string[] }>(`SELECT billing_loss_movement_failed_relays($1) AS ids`, [disputeId])).rows[0]!.ids;
     if (localFailed.some((id) => !clearedByRead.includes(id) || read!.failedAttemptEvidence === null)) return { clean: false, reason: 'failure_evidence_unknown' };
-    return { clean: true, readStartedAt, clearedByRead };
+    // Core V2 R3-F2 M4a: what the same answer stated about each cleared relay, carried to the effect's transaction as evidence (never a decision input)
+    return { clean: true, readStartedAt, clearedByRead, reliance: relianceStatements(clearedByRead, read!.relianceEvidence, read!.failedAttemptEvidence) };
   }
 
   /** S0-C15A item 4: the evidence class of the exposure of `disputeId`, from one fresh read. Any failure is `refund_evidence_unresolved`, never a refusal to open. */

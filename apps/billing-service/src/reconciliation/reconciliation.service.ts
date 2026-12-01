@@ -15,6 +15,7 @@ import { LateSuccessService } from './late-success.service.js';
 import { trustedLossCompany } from './loss-scope.js';
 import { FRESHNESS_REFUSAL, FreshnessRefusalRecorder } from '../refunds/freshness-refusal-recorder.js';
 import { RefundEvidenceReader } from '../refunds/refund-evidence.js';
+import { recordReliance, type RelianceStatement } from '../refunds/reliance-evidence.js';
 import { PAYMENT_REFUND_CLIENT, type CaptureReadOutcome, type FailedAttemptFinalityRead, type PaymentRefundClient } from '../refunds/payment-refund-client.js';
 import { PAYMENT_RECONCILIATION_CLIENT, type PaymentItem, type PaymentItemKind, type PaymentReconciliationClient } from './payment-reconciliation-client.js';
 import { FinancialWorkerGate } from '../refunds/financial-safety.js';
@@ -663,7 +664,7 @@ export class ReconciliationService {
                OR (EXISTS (SELECT 1 FROM dispute_loss_effect e WHERE e."disputeId" = l."disputeId" AND e.outcome = 'reversed_purchase')
                    AND NOT EXISTS (SELECT 1 FROM financial_loss f WHERE f.kind = 'direct_chargeback_write_off' AND f."paymentId" = l."paymentId")))`);
     for (const l of rows) {
-      let attested: { readStartedAt: Date; clearedByRead: string[] } | null = null;
+      let attested: { readStartedAt: Date; clearedByRead: string[]; reliance: RelianceStatement[] } | null = null;
       if (!l.refunded) {
         const verdict = await this.evidence.check(l.disputeId);
         if (!verdict.clean) {
@@ -682,8 +683,10 @@ export class ReconciliationService {
           }
           // Core V2 R3: this transaction's attestation of the clean read; the database refuses the write-off without it, or beside a risk marker
           if (!attested) return;
-          await q.query(`INSERT INTO loss_effect_attestation ("disputeId", effect, "clearedByRead", "paymentReadStartedAt") VALUES ($1, 'direct_chargeback_write_off', $2, $3)`,
-            [l.disputeId, attested.clearedByRead, attested.readStartedAt]);
+          const attestation = (await q.query<{ id: string; clearRelays: string[] }>(
+            `INSERT INTO loss_effect_attestation ("disputeId", effect, "clearedByRead", "paymentReadStartedAt", "evidenceVersion") VALUES ($1, 'direct_chargeback_write_off', $2, $3, 2)
+             RETURNING id, "clearRelays"`, [l.disputeId, attested.clearedByRead, attested.readStartedAt])).rows[0]!;
+          await recordReliance(q, attestation, attested.reliance); // Core V2 R3-F2 M4a: evidence of what the write-off relied on, or nothing at all
           const loss = (await q.query<{ id: string }>(
             `INSERT INTO financial_loss (kind, "evidenceKey", "companyId", "organizationId", "paymentId", "disputeId", amount, currency)
              VALUES ('direct_chargeback_write_off', $1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING RETURNING id`, // once per evidence, and once per capture (0049)
