@@ -14,6 +14,7 @@ import { createTestDatabase, type TestDatabase } from '@nawara/service-kit/testi
 import { BILLING_OPERATIONS } from '../src/admission/caller-admission.policy.js';
 import { billingMigrationsDir } from '../src/app.module.js';
 import { BILLING_CONFIG } from '../src/config/billing-config.token.js';
+import { loadBillingConfig } from '../src/config/billing-config.js';
 import type { BillingConfig } from '../src/config/billing-config.js';
 import type { PaymentEventFacts, PaymentEventName } from '../src/domain/payment-event-decision.js';
 import type { PaymentCreateBody } from '../src/domain/payment-request-mapping.js';
@@ -41,7 +42,7 @@ import { ReconciliationCases } from '../src/reconciliation/reconciliation-cases.
 import { trustedLossCompany } from '../src/reconciliation/loss-scope.js';
 import type { PaymentRelianceClient, RelianceCapability, RelianceOutcomeResult, RelianceRecordResult, RelianceRequest } from '../src/reliance-shadow/payment-reliance-client.js';
 import { RelianceShadowModule, relianceShadowDb } from '../src/reliance-shadow/reliance-shadow.module.js';
-import { RELIANCE_SHADOW_APPLICATION, RELIANCE_SHADOW_DB, RelianceShadowService } from '../src/reliance-shadow/reliance-shadow.service.js';
+import { CLAIM_MARGIN_MS, CLAIM_MS, RELIANCE_SHADOW_APPLICATION, RETRY_MINUTES, RELIANCE_SHADOW_DB, RelianceShadowService } from '../src/reliance-shadow/reliance-shadow.service.js';
 import { RefundAuthorizationService } from '../src/refunds/refund-authorization.service.js';
 import { createTestApp, type TestApp } from './support/app.js';
 import { FakeAuth } from './support/fake-auth.js';
@@ -5848,6 +5849,61 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
             expect((await workOf(x.disputeId)).closedReason).toBe('acknowledged');
           }
           for (const d of ds) expect((await intentOf(d.disputeId)).attestationId).toBe((await writerAttestation(d.disputeId)).id);
+        });
+
+        it('a worker paused past its claim writes nothing: another claim takes the intent over, finishes it, and the paused worker\'s late answer is discarded', async () => {
+          const x = await direct();
+          let release!: () => void;
+          const paused = new Promise<void>((r) => { release = r; });
+          let entered!: () => void;
+          const inside = new Promise<void>((r) => { entered = r; });
+          let first = true;
+          fake.scripts.set(x.paymentId, { record: async (_r, commit) => {
+            if (!first) return commit();
+            first = false;
+            entered();
+            await paused; // worker A is paused while its request is in flight
+            return commit();
+          } });
+          const a = shadow.drainOnce();
+          await inside;
+          await due(x.disputeId); // as if A's claim had run out
+          await shadow2.drainOnce(); // worker B claims it, repeats the SAME intent, stores the answer and acknowledges it
+          expect(await workOf(x.disputeId)).toMatchObject({ closedReason: 'acknowledged', tries: 2 });
+          const before = { answer: await answerOf(x.disputeId), observed: await observed(x.disputeId) };
+          release();
+          await a; // A's request returns now: its answer is discarded, it sends no PAY-18 and writes nothing
+          expect(fake.of(x.paymentId)).toEqual(['capability', 'record', 'record', 'used']);
+          expect(new Set(fake.calls.filter((c) => c.call === 'record' && c.paymentId === x.paymentId).map((c) => c.request!.intentId)).size).toBe(1);
+          expect({ answer: await answerOf(x.disputeId), observed: await observed(x.disputeId) }).toEqual(before);
+          expect(await workOf(x.disputeId)).toMatchObject({ closedReason: 'acknowledged', tries: 2 });
+        });
+
+        it('no request starts after the worker\'s own claim deadline: a worker that resumes late stops before PAY-17 and writes nothing; the next claim does it', async () => {
+          const x = await direct();
+          const now = performance.now.bind(performance);
+          let skew = 0;
+          const clock = vi.spyOn(performance, 'now').mockImplementation(() => now() + skew);
+          try {
+            fake.scripts.set(x.paymentId, { beforeCapability: async () => { skew = CLAIM_MS; } }); // the capability read returns only after the claim ran out
+            await shadow.drainOnce();
+          } finally {
+            clock.mockRestore();
+          }
+          expect(fake.of(x.paymentId)).toEqual(['capability']);
+          expect(await workOf(x.disputeId)).toMatchObject({ tries: 1, firstRequestStartedAt: null, closedReason: null });
+          // the deadline itself: before the claim ends, by more than the longest call this configuration allows
+          const config = t.app.get<BillingConfig>(BILLING_CONFIG, { strict: false });
+          expect(() => loadBillingConfig({ ...process.env, NODE_ENV: 'test', DATABASE_URL: db.url, AUTH_SERVICE_URL: 'http://auth.invalid', PAYMENT_SERVICE_URL: 'http://payment.invalid',
+            PAYMENT_SERVICE_TOKEN: 'p'.repeat(43), BILLING_SUPPORTED_CURRENCIES: 'TND', PAYMENT_TIMEOUT_MS: '60001' })).toThrow(/PAYMENT_TIMEOUT_MS/);
+          expect(config.paymentTimeoutMs).toBeLessThanOrEqual(60_000);
+          expect(CLAIM_MARGIN_MS).toBeGreaterThan(60_000);
+          expect(CLAIM_MS).toBe(RETRY_MINUTES * 60_000 - CLAIM_MARGIN_MS);
+          expect(await observed(x.disputeId)).toEqual([]);
+          fake.scripts.clear();
+          await due(x.disputeId);
+          await shadow.drainOnce();
+          expect([fake.of(x.paymentId), (await workOf(x.disputeId)).closedReason]).toEqual([['capability', 'capability', 'record', 'used'], 'acknowledged']);
         });
 
         it('pacing: at most one attempt per 15 minutes, crash or not; PAY-18 alone is repeated once PAY-17 is answered; a refused scope is repeated, never final', async () => {
