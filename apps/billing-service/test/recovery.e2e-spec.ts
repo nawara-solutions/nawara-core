@@ -13,6 +13,7 @@ import {
 import { createTestDatabase, type TestDatabase } from '@nawara/service-kit/testing';
 import { BILLING_OPERATIONS } from '../src/admission/caller-admission.policy.js';
 import { billingMigrationsDir } from '../src/app.module.js';
+import { BILLING_CONFIG } from '../src/config/billing-config.token.js';
 import type { BillingConfig } from '../src/config/billing-config.js';
 import type { PaymentEventFacts, PaymentEventName } from '../src/domain/payment-event-decision.js';
 import type { PaymentCreateBody } from '../src/domain/payment-request-mapping.js';
@@ -38,6 +39,9 @@ import { ReconciliationModule } from '../src/reconciliation/reconciliation.modul
 import { ReconciliationService } from '../src/reconciliation/reconciliation.service.js';
 import { ReconciliationCases } from '../src/reconciliation/reconciliation-cases.js';
 import { trustedLossCompany } from '../src/reconciliation/loss-scope.js';
+import type { PaymentRelianceClient, RelianceCapability, RelianceOutcomeResult, RelianceRecordResult, RelianceRequest } from '../src/reliance-shadow/payment-reliance-client.js';
+import { RelianceShadowModule, relianceShadowDb } from '../src/reliance-shadow/reliance-shadow.module.js';
+import { RELIANCE_SHADOW_APPLICATION, RELIANCE_SHADOW_DB, RelianceShadowService } from '../src/reliance-shadow/reliance-shadow.service.js';
 import { RefundAuthorizationService } from '../src/refunds/refund-authorization.service.js';
 import { createTestApp, type TestApp } from './support/app.js';
 import { FakeAuth } from './support/fake-auth.js';
@@ -5471,6 +5475,782 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
           expect(readFileSync(join(src, 'refunds/reliance-evidence.ts'), 'utf8')).not.toMatch(/\bSELECT\b|RETURNING/); // write-only
           expect((await admin.query(`SELECT proname FROM pg_proc WHERE pronamespace = 'public'::regnamespace AND prosrc LIKE '%loss_effect_reliance%' ORDER BY 1`)).rows.map((x: Row) => x.proname))
             .toEqual(['billing_loss_effect_reliance_commit_check', 'billing_loss_effect_reliance_guard', 'billing_loss_effect_reliance_status']);
+        });
+      });
+
+      // ─── Core V2 R3-F2 M4b P1 (migration 0061): the reliance SHADOW (after the effect commits; no financial authority) ───
+      describe('R3-F2 M4b P1 reliance shadow (after the effect has committed; no financial authority)', () => {
+        type Script = { capability?: RelianceCapability; beforeCapability?: () => Promise<void>; record?: (request: RelianceRequest, commit: () => RelianceRecordResult) => Promise<RelianceRecordResult>; used?: (ok: RelianceOutcomeResult) => Promise<RelianceOutcomeResult> };
+        /** Payment as P0 behaves (one reliance per intent id, replayed), scripted per payment. */
+        class FakeReliances implements PaymentRelianceClient {
+          readonly scripts = new Map<string, Script>();
+          readonly stored = new Map<string, { paymentId: string; request: string; result: RelianceRecordResult }>();
+          calls: Array<{ call: 'capability' | 'record' | 'used'; paymentId: string; request?: RelianceRequest; relianceId?: string }> = [];
+          async capability(paymentId: string): Promise<RelianceCapability> {
+            this.calls.push({ call: 'capability', paymentId });
+            await this.scripts.get(paymentId)?.beforeCapability?.();
+            return this.scripts.get(paymentId)?.capability ?? 'supported';
+          }
+          async record(paymentId: string, r: RelianceRequest): Promise<RelianceRecordResult> {
+            const request = { intentId: r.intentId, disputeId: r.disputeId, effect: r.effect, captureFactId: r.captureFactId, attempts: r.attempts };
+            this.calls.push({ call: 'record', paymentId, request });
+            const commit = (): RelianceRecordResult => {
+              const old = this.stored.get(r.intentId);
+              if (old) return old.request === JSON.stringify(request) ? old.result : { kind: 'conflict' };
+              const result: RelianceRecordResult = { kind: 'recorded', answer: { relianceId: randomUUID(), evaluatedAt: '2026-12-01T10:00:00.000Z', validUntil: '2026-12-01T10:02:00.000Z',
+                attempts: r.attempts.map((refundAttemptId) => ({ refundAttemptId, finality: 'not_final', finalityBasis: 'no_finality_record', certificate: null })) } };
+              this.stored.set(r.intentId, { paymentId, request: JSON.stringify(request), result });
+              return result;
+            };
+            const script = this.scripts.get(paymentId)?.record;
+            return script ? script(request, commit) : commit();
+          }
+          async used(relianceId: string, intentId: string): Promise<RelianceOutcomeResult> {
+            const paymentId = this.stored.get(intentId)?.paymentId ?? '';
+            this.calls.push({ call: 'used', paymentId, relianceId });
+            const ok: RelianceOutcomeResult = { kind: 'used', outcomeAcceptedAt: '2026-12-01T10:00:01.000Z' };
+            const script = this.scripts.get(paymentId)?.used;
+            return script ? script(ok) : ok;
+          }
+          of(paymentId: string) { return this.calls.filter((c) => c.paymentId === paymentId).map((c) => c.call); }
+        }
+        const fake = new FakeReliances();
+        const role = `p1_shadow_${randomBytes(4).toString('hex')}`;
+        const TABLES = ['reliance_shadow_start', 'reliance_intent', 'reliance_work', 'reliance_answer', 'reliance_outcome_ack', 'reliance_observation'];
+        const dbs: DbService[] = [];
+        let shadow: RelianceShadowService;
+        let shadow2: RelianceShadowService;
+        beforeAll(async () => {
+          // THE STRONGEST ISOLATION CHECK: a login that can only READ four existing tables (no write, and so no row lock: FOR UPDATE / SHARE need more)
+          const pw = randomBytes(12).toString('hex');
+          await admin.query(`CREATE ROLE ${role} LOGIN PASSWORD '${pw}' NOSUPERUSER NOCREATEDB NOCREATEROLE`);
+          await admin.query(`GRANT CONNECT ON DATABASE ${new URL(db.url).pathname.slice(1)} TO ${role}; GRANT USAGE ON SCHEMA public TO ${role};
+            GRANT SELECT ON financial_loss, recovery_obligation, loss_effect_attestation, payment_dispute_loss TO ${role};
+            GRANT SELECT, INSERT ON ${TABLES.join(', ')} TO ${role};
+            GRANT UPDATE ("nextAt", tries, "firstRequestStartedAt", "closedReason") ON reliance_work TO ${role}`);
+          const url = new URL(db.url);
+          url.username = role;
+          url.password = pw;
+          dbs.push(relianceShadowDb(url.toString()), relianceShadowDb(url.toString()));
+          shadow = new RelianceShadowService(dbs[0]!, fake);
+          shadow2 = new RelianceShadowService(dbs[1]!, fake);
+        });
+        beforeEach(() => {
+          fake.calls = [];
+          fake.scripts.clear();
+        });
+        afterAll(async () => {
+          for (const d of dbs) await d.onApplicationShutdown();
+          await admin.query(`DROP OWNED BY ${role}`);
+          await admin.query(`DROP ROLE ${role}`);
+        });
+
+        const intentOf = (disputeId: string) => one('SELECT * FROM reliance_intent WHERE "disputeId" = $1', [disputeId]);
+        const workOf = async (disputeId: string) => one(`SELECT w.* FROM reliance_work w JOIN reliance_intent i ON i.id = w."intentId" WHERE i."disputeId" = $1`, [disputeId]);
+        const answerOf = async (disputeId: string) => one(`SELECT a.* FROM reliance_answer a JOIN reliance_intent i ON i.id = a."intentId" WHERE i."disputeId" = $1`, [disputeId]);
+        const observed = async (disputeId: string) => (await admin.query(
+          `SELECT DISTINCT o.step || ':' || o.class AS k FROM reliance_observation o JOIN reliance_intent i ON i.id = o."intentId" WHERE i."disputeId" = $1 ORDER BY 1`, [disputeId])).rows.map((r: Row) => r.k as string);
+        /** LABELLED FIXTURE (triggers off): the intent's next attempt is due now. */
+        const due = async (disputeId: string) => backdate((await intentOf(disputeId)).id, `UPDATE reliance_work SET "nextAt" = now() - interval '1 second' WHERE "intentId" = $1`);
+        const started = async () => { await shadow.drainOnce(); };
+        const directLoss = async () => {
+          const d = await directPurchase();
+          const r = await failedRelay(d.paymentId);
+          return { paymentId: d.paymentId, amount: d.amount, relay: r.attemptId, caseId: r.caseId, disputeId: await loseAny(d.paymentId, d.amount) };
+        };
+        const direct = async () => {
+          await started();
+          const x = await directLoss();
+          await reconciliation().drainOnce();
+          expect(await one('SELECT kind FROM financial_loss WHERE "disputeId" = $1', [x.disputeId])).toEqual({ kind: 'direct_chargeback_write_off' });
+          return x;
+        };
+        /** Each in its own Organization: an open obligation restricts that Organization's new requests (T3), as it must. */
+        const assistedLossOf = async () => {
+          ORG = randomUUID();
+          resetIdentities();
+          const a = await assistedPaid();
+          const r = await failedRelay(a.paymentId);
+          return { ...a, relay: r.attemptId, disputeId: await lose(a.paymentId, a.amount) };
+        };
+        const assisted = async () => {
+          await started();
+          const x = await assistedLossOf();
+          expect(await recovery().visit(x.disputeId)).toBe('opened');
+          return x;
+        };
+        const attestV2 = async (c: pg.PoolClient, disputeId: string, effect: string, relays: string[]) => {
+          const a = (await c.query(`INSERT INTO loss_effect_attestation ("disputeId", effect, "clearedByRead", "paymentReadStartedAt", "evidenceVersion")
+            VALUES ($1, $2, $3, clock_timestamp(), 2) RETURNING id, "clearRelays"`, [disputeId, effect, relays])).rows[0] as Row;
+          for (const id of a.clearRelays) await c.query(`INSERT INTO loss_effect_reliance ("attestationId", "relayId", answer, "certificateStatement") VALUES ($1, $2, 'absent', 'absent')`, [a.id, id]);
+          return a;
+        };
+        const writerAttestation = (disputeId: string) => one(`SELECT a.id, a."clearRelays" FROM loss_effect_attestation a JOIN financial_loss f ON f."disputeId" = a."disputeId"
+          AND f."recordedAt" = a."recordedAt" WHERE a."disputeId" = $1`, [disputeId]);
+
+        it('activation boundary (P1-2): nothing from before the first enabled pass is recorded, not even an effect whose transaction began before it and committed after it; a later one is', async () => {
+          expect(await count('SELECT count(*) AS n FROM reliance_shadow_start')).toBe(0);
+          const before = await directLoss();
+          await reconciliation().drainOnce();
+          const straddle = await assistedLossOf();
+          const o = await obligationSql(straddle, straddle.disputeId);
+          const c = await asApp();
+          try {
+            await c.query('BEGIN');
+            await attestV2(c, straddle.disputeId, 'recovery_obligation', [straddle.relay]);
+            await c.query(o.sql, o.params);
+            await shadow.drainOnce(); // the start is recorded while that transaction is open, and waits for none of its locks
+            await c.query('COMMIT');
+          } finally {
+            c.release(true);
+          }
+          const start = await one('SELECT "startedAt" FROM reliance_shadow_start');
+          await shadow.drainOnce();
+          expect(await count('SELECT count(*) AS n FROM financial_loss WHERE "disputeId" = $1', [before.disputeId])).toBe(1);
+          expect((await obligationOf(straddle.disputeId)).status).toBe('open');
+          expect(await count('SELECT count(*) AS n FROM reliance_intent')).toBe(0); // every effect of this whole suite so far, these two included
+          const later = await direct();
+          await shadow.drainOnce();
+          expect((await intentOf(later.disputeId)).basis).toBe('derived');
+          expect(await one('SELECT "startedAt" FROM reliance_shadow_start')).toEqual(start); // written once
+          expect(await count(`SELECT count(*) AS n FROM reliance_intent i WHERE i."effectAt" < (SELECT "startedAt" FROM reliance_shadow_start)`)).toBe(0);
+        });
+
+        it('both effects: one intent with exactly the writer\'s evidence, PAY-17 then PAY-18 once, acknowledged; more passes change nothing; only the contract\'s fields cross', async () => {
+          for (const [x, effect] of [[await direct(), 'direct_chargeback_write_off'], [await assisted(), 'recovery_obligation']] as const) {
+            await shadow.drainOnce();
+            const i = await intentOf(x.disputeId);
+            const a = await one('SELECT id, "captureFactId", "clearRelays" FROM loss_effect_attestation WHERE "disputeId" = $1', [x.disputeId]);
+            expect(i).toMatchObject({ effect, basis: 'derived', paymentId: x.paymentId, companyId: COMPANY, platformId: effect === 'recovery_obligation' ? PLATFORM : null,
+              attestationId: a.id, captureFactId: a.captureFactId, attempts: [x.relay] });
+            expect(a.clearRelays).toEqual([x.relay]);
+            expect(fake.of(x.paymentId)).toEqual(['capability', 'record', 'used']);
+            expect(fake.calls.find((c) => c.call === 'record' && c.paymentId === x.paymentId)!.request).toEqual({ intentId: i.id, disputeId: x.disputeId, effect, captureFactId: a.captureFactId, attempts: [x.relay] });
+            expect(await workOf(x.disputeId)).toMatchObject({ closedReason: 'acknowledged', tries: 1 });
+            expect(await count('SELECT count(*) AS n FROM reliance_outcome_ack k JOIN reliance_answer a USING ("intentId", "relianceId") WHERE k."intentId" = $1', [i.id])).toBe(1);
+            await due(x.disputeId);
+            await shadow.drainOnce();
+            await shadow2.drainOnce();
+            expect(fake.of(x.paymentId)).toHaveLength(3);
+            expect(await count('SELECT count(*) AS n FROM reliance_intent WHERE "disputeId" = $1', [x.disputeId])).toBe(1);
+          }
+        });
+
+        it('a losing write-off pass with DIFFERENT relays, committed before the intent is derived or only after PAY-17 was sent, is never selected', async () => {
+          for (const when of ['before', 'after'] as const) {
+            await started();
+            const d = await directLoss();
+            await send(request(server()).post(`/billing/admin/refund-cases/${d.caseId}/authorizations`), 'owner-tok', key()).send({ receiptSecret: randomBytes(32).toString('base64url') }).expect(201);
+            const second = (await one(`SELECT id FROM refund_authorization_relay WHERE "refundCaseId" = $1 AND id <> $2`, [d.caseId, d.relay])).id as string;
+            const both = [d.relay, second].sort();
+            pay08.answers.set(d.paymentId, { attempts: both.map((id) => ({ refundAttemptId: id, status: 'failed' as const, approvedBy: { userId: U.owner } })), refusals: [], authorizations: [],
+              unallocatedFacts: [], failedAttemptEvidence: both.map((id) => ({ refundAttemptId: id, state: 'none' as const })) } as unknown as PaymentRefunds);
+            await reconcileRelay(second);
+            await reconciliation().drainOnce();
+            const winner = await writerAttestation(d.disputeId);
+            expect(winner.clearRelays).toEqual(both);
+            // LABELLED FIXTURE (triggers off): the mirror changes, so a pass that lost the race attests other relays
+            await backdate(second, `UPDATE refund_authorization_relay SET "attemptStatus" = 'authorization_expired' WHERE id = $1`);
+            const c = await asApp();
+            try {
+              await c.query('BEGIN');
+              const loser = await attestV2(c, d.disputeId, 'direct_chargeback_write_off', [d.relay]);
+              expect(loser.clearRelays).toEqual([d.relay]);
+              // the real writer's statement, as the losing pass: a no-op
+              expect((await c.query(`INSERT INTO financial_loss (kind, "evidenceKey", "companyId", "organizationId", "paymentId", "disputeId", amount, currency)
+                SELECT kind, "evidenceKey", "companyId", "organizationId", "paymentId", "disputeId", amount, currency FROM financial_loss WHERE "disputeId" = $1
+                ON CONFLICT DO NOTHING RETURNING id`, [d.disputeId])).rowCount).toBe(0);
+              if (when === 'before') await c.query('COMMIT');
+              await shadow.drainOnce(); // `after`: the loser is still open, holding the payment lock; the shadow waits for nothing
+              expect(fake.of(d.paymentId), when).toEqual(['capability', 'record', 'used']);
+              if (when === 'after') await c.query('COMMIT');
+            } finally {
+              c.release(true);
+            }
+            expect(await count('SELECT count(*) AS n FROM loss_effect_attestation WHERE "disputeId" = $1', [d.disputeId]), when).toBe(2); // both really committed
+            await shadow2.drainOnce();
+            expect(await intentOf(d.disputeId), when).toMatchObject({ basis: 'derived', attestationId: winner.id, attempts: both });
+            expect(fake.calls.filter((x) => x.call === 'record' && x.paymentId === d.paymentId).map((x) => x.request!.attempts), when).toEqual([both]);
+          }
+        });
+
+        it('an unused attestation creates nothing; beside one, a write-off still finds its writer, and an obligation (which has no transaction to compare) is unattributed, never guessed', async () => {
+          await started();
+          const d = await directLoss();
+          const a = await assistedLossOf();
+          const c = await asApp();
+          try {
+            await tx(c, () => attestV2(c, d.disputeId, 'direct_chargeback_write_off', [d.relay]));
+            await tx(c, () => attestV2(c, a.disputeId, 'recovery_obligation', [a.relay]));
+          } finally {
+            c.release(true);
+          }
+          await shadow.drainOnce();
+          expect([await intentOf(d.disputeId), await intentOf(a.disputeId)]).toEqual([undefined, undefined]);
+          await reconciliation().drainOnce();
+          expect(await recovery().visit(a.disputeId)).toBe('opened');
+          await shadow.drainOnce();
+          expect(await intentOf(d.disputeId)).toMatchObject({ basis: 'derived', attestationId: (await writerAttestation(d.disputeId)).id });
+          expect(await intentOf(a.disputeId)).toMatchObject({ basis: 'unattributed', attestationId: null, attempts: null });
+          expect([fake.of(a.paymentId), await workOf(a.disputeId)]).toEqual([[], undefined]);
+          // the other order: the writer's attestation is the first, the unused one commits after it (the first match is never taken either)
+          const late = await assistedLossOf();
+          expect(await recovery().visit(late.disputeId)).toBe('opened');
+          const l = await asApp();
+          try {
+            await tx(l, () => attestV2(l, late.disputeId, 'recovery_obligation', [late.relay]));
+          } finally {
+            l.release(true);
+          }
+          await shadow.drainOnce();
+          expect(await intentOf(late.disputeId)).toMatchObject({ basis: 'unattributed', attestationId: null, attempts: null });
+          expect([fake.of(late.paymentId), await workOf(late.disputeId)]).toEqual([[], undefined]);
+        });
+
+        it('attribution fails closed: a replaced xmin or another time is unattributed; an updated obligation is still derived; an older writer is legacy_unrecorded; none but the derived one is sent', async () => {
+          const restored = await direct();
+          await backdate(restored.disputeId, 'UPDATE financial_loss SET amount = amount WHERE "disputeId" = $1'); // LABELLED FIXTURE: as after a restore, another xmin
+          const shifted = await direct();
+          await backdate(shifted.disputeId, `UPDATE loss_effect_attestation SET "recordedAt" = "recordedAt" + interval '1 microsecond' WHERE "disputeId" = $1`); // LABELLED FIXTURE
+          const shiftedO = await assisted();
+          await backdate(shiftedO.disputeId, `UPDATE loss_effect_attestation SET "recordedAt" = "recordedAt" + interval '1 microsecond' WHERE "disputeId" = $1`);
+          const updated = await assisted();
+          const xmin = async () => (await one('SELECT xmin::text AS x FROM recovery_obligation WHERE "disputeId" = $1', [updated.disputeId])).x as string;
+          const was = await xmin();
+          await backdate(updated.disputeId, 'UPDATE recovery_obligation SET "baseAmount" = "baseAmount" WHERE "disputeId" = $1'); // as a recovery's update does
+          expect(await xmin()).not.toBe(was);
+          const legacy = await assistedLossOf();
+          const o = await obligationSql(legacy, legacy.disputeId);
+          const c = await asApp();
+          try {
+            await tx(c, async () => { await c.query(attestSql, [legacy.disputeId, 'recovery_obligation', [legacy.relay]]); await c.query(o.sql, o.params); }); // exactly the pre-M4a insert
+          } finally {
+            c.release(true);
+          }
+          await shadow.drainOnce();
+          const bases = [];
+          for (const x of [restored, shifted, shiftedO, updated, legacy]) bases.push((await intentOf(x.disputeId)).basis);
+          expect(bases).toEqual(['unattributed', 'unattributed', 'unattributed', 'derived', 'legacy_unrecorded']);
+          for (const x of [restored, shifted, shiftedO, legacy]) expect([fake.of(x.paymentId), await workOf(x.disputeId)]).toEqual([[], undefined]);
+          expect(fake.of(updated.paymentId)).toEqual(['capability', 'record', 'used']);
+        });
+
+        it('never before the effect has committed: the database refuses an intent in the effect\'s own transaction, for another transaction\'s uncommitted effect, and for none', async () => {
+          await started();
+          const a = await assistedLossOf();
+          const o = await obligationSql(a, a.disputeId);
+          const insert = `INSERT INTO reliance_intent ("disputeId", effect) VALUES ($1, 'recovery_obligation')`;
+          const c = await asApp();
+          try {
+            const own = await tx(c, async () => { await attestV2(c, a.disputeId, 'recovery_obligation', [a.relay]); await c.query(o.sql, o.params); await c.query(insert, [a.disputeId]); }).then(() => null, (e: unknown) => e as Row);
+            expect(own).toMatchObject({ constraint: 'reliance_intent_effect' });
+            await c.query('BEGIN');
+            await attestV2(c, a.disputeId, 'recovery_obligation', [a.relay]);
+            await c.query(o.sql, o.params);
+            await expect(admin.query(insert, [a.disputeId])).rejects.toMatchObject({ constraint: 'reliance_intent_effect' });
+            await shadow.drainOnce();
+            expect(await intentOf(a.disputeId)).toBeUndefined();
+            await c.query('ROLLBACK');
+          } finally {
+            c.release(true);
+          }
+          await expect(admin.query(insert, [a.disputeId])).rejects.toMatchObject({ constraint: 'reliance_intent_effect' });
+          await shadow.drainOnce();
+          expect(await intentOf(a.disputeId)).toBeUndefined();
+        });
+
+        it('only `supported` allows the first PAY-17: every other capability is kept as its own class, nothing is sent, and the intent is tried again 15 minutes later', async () => {
+          const x = await direct();
+          for (const capability of ['not_advertised', 'unknown_version', 'denied', 'not_found', 'temporary', 'unrecognized'] as const) {
+            fake.calls = [];
+            fake.scripts.set(x.paymentId, { capability });
+            if (await intentOf(x.disputeId)) await due(x.disputeId);
+            await shadow.drainOnce();
+            expect(fake.of(x.paymentId), capability).toEqual(['capability']);
+            expect(await observed(x.disputeId)).toContain(`capability:${capability}`);
+            expect(await workOf(x.disputeId)).toMatchObject({ firstRequestStartedAt: null, closedReason: null });
+          }
+          expect(await observed(x.disputeId)).toHaveLength(6); // each stays distinguishable
+          fake.scripts.clear();
+          fake.calls = [];
+          await due(x.disputeId);
+          await shadow.drainOnce();
+          expect([fake.of(x.paymentId), (await workOf(x.disputeId)).closedReason]).toEqual([['capability', 'record', 'used'], 'acknowledged']);
+        });
+
+        it('a lost PAY-17 response is repeated with the SAME intent id and content, even when another (older) instance then advertises nothing; one reliance exists', async () => {
+          const x = await assisted();
+          fake.scripts.set(x.paymentId, { record: async (_r, commit) => { commit(); return { kind: 'temporary' }; } }); // Payment committed; the answer was lost
+          await shadow.drainOnce();
+          const first = (await workOf(x.disputeId)).firstRequestStartedAt as Date;
+          expect([await observed(x.disputeId), await answerOf(x.disputeId), first instanceof Date]).toEqual([['record:temporary'], undefined, true]);
+          for (const kind of ['denied', 'not_found', 'unrecognized', 'temporary'] as const) { // mixed instances: still uncertain, still repeated
+            fake.scripts.set(x.paymentId, { capability: 'not_advertised', record: async () => ({ kind }) });
+            await due(x.disputeId);
+            await shadow.drainOnce();
+          }
+          fake.scripts.set(x.paymentId, { capability: 'not_advertised' });
+          await due(x.disputeId);
+          await shadow2.drainOnce();
+          const id = (await intentOf(x.disputeId)).id as string;
+          const records = fake.calls.filter((c) => c.call === 'record' && c.paymentId === x.paymentId);
+          expect([records.length, new Set(records.map((c) => JSON.stringify(c.request))).size, records[0]!.request!.intentId]).toEqual([6, 1, id]);
+          expect(fake.of(x.paymentId).filter((c) => c === 'capability')).toHaveLength(1); // asked once, before the first request only
+          expect([...fake.stored.values()].filter((s) => s.paymentId === x.paymentId)).toHaveLength(1);
+          expect(await workOf(x.disputeId)).toMatchObject({ closedReason: 'acknowledged', firstRequestStartedAt: first });
+        });
+
+        it('a crash at each step (before the first request, before the answer or the acknowledgement is stored) is resolved from the rows with the same ids', async () => {
+          const failing = async (table: string, event: string, fn: () => Promise<void>) => { // LABELLED FIXTURE, always dropped
+            await admin.query(`CREATE FUNCTION p1_inject() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected failure'; END $$`);
+            await admin.query(`CREATE TRIGGER zz_p1_inject BEFORE ${event} ON ${table} FOR EACH ROW EXECUTE FUNCTION p1_inject()`);
+            try { await fn(); } finally {
+              await admin.query(`DROP TRIGGER zz_p1_inject ON ${table}`);
+              await admin.query('DROP FUNCTION p1_inject()');
+            }
+          };
+          const cases: Array<[string, string, string[], string[]]> = [
+            ['reliance_work', 'UPDATE OF "firstRequestStartedAt"', ['capability'], ['capability', 'capability', 'record', 'used']],
+            ['reliance_answer', 'INSERT', ['capability', 'record'], ['capability', 'record', 'record', 'used']],
+            ['reliance_outcome_ack', 'INSERT', ['capability', 'record', 'used'], ['capability', 'record', 'used', 'used']],
+          ];
+          for (const [table, event, during, after] of cases) {
+            const x = await direct();
+            await failing(table, event, async () => { await shadow.drainOnce(); }); // reported, never thrown: the pass goes on
+            expect(fake.of(x.paymentId), table).toEqual(during);
+            expect((await workOf(x.disputeId)).closedReason, table).toBeNull();
+            await shadow2.drainOnce(); // another process: the claim still excludes it
+            expect(fake.of(x.paymentId), table).toEqual(during);
+            await due(x.disputeId);
+            await shadow2.drainOnce();
+            expect(fake.of(x.paymentId), table).toEqual(after);
+            expect((await workOf(x.disputeId)).closedReason, table).toBe('acknowledged');
+            expect([...fake.stored.values()].filter((s) => s.paymentId === x.paymentId), table).toHaveLength(1);
+            expect(new Set(fake.calls.filter((c) => c.call === 'used' && c.paymentId === x.paymentId).map((c) => c.relianceId)).size, table).toBe(1);
+          }
+        });
+
+        it('two workers at once, over several concurrent effects: one intent per effect and one PAY-17 and PAY-18 each', async () => {
+          await started();
+          const ds = [];
+          for (let i = 0; i < 3; i += 1) ds.push(await directLoss());
+          const as = [];
+          for (let i = 0; i < 2; i += 1) as.push(await assistedLossOf());
+          type Recognize = { recognizeChargebackLosses: (tally: { opened: number; losses: number }) => Promise<void> };
+          const recognize = () => (reconciliation() as unknown as Recognize).recognizeChargebackLosses({ opened: 0, losses: 0 }); // LABELLED TEST AID: past the per-instance flag
+          const results = await Promise.allSettled([recognize(), recognize(), ...as.flatMap((x) => [recovery().visit(x.disputeId), recovery().visit(x.disputeId)]), shadow.drainOnce(), shadow2.drainOnce()]);
+          expect(results.filter((r) => r.status === 'rejected')).toEqual([]);
+          for (let i = 0; i < 3; i += 1) await Promise.all([shadow.drainOnce(), shadow2.drainOnce()]);
+          for (const x of [...ds, ...as]) {
+            expect(fake.of(x.paymentId)).toEqual(['capability', 'record', 'used']);
+            expect(await count('SELECT count(*) AS n FROM reliance_intent WHERE "disputeId" = $1', [x.disputeId])).toBe(1);
+            expect((await intentOf(x.disputeId)).basis).toBe('derived');
+            expect((await workOf(x.disputeId)).closedReason).toBe('acknowledged');
+          }
+          for (const d of ds) expect((await intentOf(d.disputeId)).attestationId).toBe((await writerAttestation(d.disputeId)).id);
+        });
+
+        it('pacing: at most one attempt per 15 minutes, crash or not; PAY-18 alone is repeated once PAY-17 is answered; a refused scope is repeated, never final', async () => {
+          const x = await direct();
+          fake.scripts.set(x.paymentId, { used: async () => ({ kind: 'temporary' }) });
+          await shadow.drainOnce();
+          const wait = Number((await one(`SELECT extract(epoch FROM w."nextAt" - clock_timestamp()) AS s FROM reliance_work w JOIN reliance_intent i ON i.id = w."intentId" WHERE i."disputeId" = $1`, [x.disputeId])).s);
+          expect(wait).toBeGreaterThan(14 * 60);
+          expect(wait).toBeLessThanOrEqual(15 * 60);
+          await shadow.drainOnce();
+          await shadow2.drainOnce();
+          expect(fake.of(x.paymentId)).toEqual(['capability', 'record', 'used']);
+          fake.scripts.clear();
+          await due(x.disputeId);
+          await shadow.drainOnce();
+          expect(fake.of(x.paymentId)).toEqual(['capability', 'record', 'used', 'used']);
+          const y = await direct();
+          fake.scripts.set(y.paymentId, { record: async () => ({ kind: 'not_clean', reason: 'refund_evidence' }) });
+          await shadow.drainOnce();
+          expect([await observed(y.disputeId), (await workOf(y.disputeId)).closedReason]).toEqual([['record:not_clean:refund_evidence'], null]);
+          fake.scripts.clear();
+          await due(y.disputeId);
+          await shadow.drainOnce();
+          expect((await workOf(y.disputeId)).closedReason).toBe('acknowledged');
+        });
+
+        it('horizon: 120 days after the effect nothing more is sent, uncertain or not, and every record is kept; just before, it still is', async () => {
+          const age = async (disputeId: string, interval: string) => backdate((await intentOf(disputeId)).id, `UPDATE reliance_intent SET "effectAt" = now() - $2::interval WHERE id = $1`, [interval]); // LABELLED FIXTURE
+          await started();
+          const [x, y] = [await directLoss(), await directLoss()];
+          await reconciliation().drainOnce();
+          for (const z of [x, y]) fake.scripts.set(z.paymentId, { record: async (_r, commit) => { commit(); return { kind: 'temporary' }; } });
+          await shadow.drainOnce();
+          fake.scripts.clear();
+          fake.calls = [];
+          await age(x.disputeId, '120 days 1 second');
+          await age(y.disputeId, '119 days 23 hours');
+          await due(x.disputeId);
+          await due(y.disputeId);
+          await shadow.drainOnce();
+          expect([fake.of(x.paymentId), fake.of(y.paymentId)]).toEqual([[], ['record', 'used']]);
+          expect(await workOf(x.disputeId)).toMatchObject({ closedReason: 'horizon', closedAt: expect.any(Date), firstRequestStartedAt: expect.any(Date) });
+          expect(await observed(x.disputeId)).toEqual(['horizon:unresolved', 'record:temporary']); // auditable, and never resolved by time
+          expect([(await intentOf(x.disputeId)).basis, await answerOf(x.disputeId)]).toEqual(['derived', undefined]);
+          await backdate((await intentOf(x.disputeId)).id, `UPDATE reliance_work SET "nextAt" = now() - interval '1 day' WHERE "intentId" = $1`);
+          await shadow.drainOnce();
+          expect(fake.of(x.paymentId)).toEqual([]);
+        });
+
+        it('horizon crossed DURING a pass: no further request starts after it, and an answer already received is still stored', async () => {
+          // 10 s of margin for the derivation and the claim; the call then WAITS until the database itself says the horizon has passed (a barrier,
+          // not a guess). The worker's deadline is taken before the claim on a monotonic clock, so it is never later than the database's.
+          const nearHorizon = async (disputeId: string) => backdate((await intentOf(disputeId)).id, `UPDATE reliance_intent SET "effectAt" = clock_timestamp() - interval '120 days' + interval '10 seconds' WHERE id = $1`); // LABELLED FIXTURE
+          let current = '';
+          const slow = async () => {
+            for (let i = 0; i < 300; i += 1) {
+              if ((await one(`SELECT clock_timestamp() >= "effectAt" + interval '120 days' AS past FROM reliance_intent WHERE "disputeId" = $1`, [current])).past) break;
+              await new Promise((r) => { setTimeout(r, 100); });
+            }
+            await new Promise((r) => { setTimeout(r, 50); });
+          };
+          const cases: Array<[Script, string[], boolean]> = [
+            [{ beforeCapability: slow }, ['capability'], false], // it crossed during the capability read: PAY-17 never starts
+            [{ record: async (_r, commit) => { await slow(); return commit(); } }, ['capability', 'record'], true], // during PAY-17: the answer is stored, PAY-18 never starts
+          ];
+          for (const [script, expected, answered] of cases) {
+            const x = await direct();
+            fake.scripts.set(x.paymentId, { capability: 'temporary' });
+            await shadow.drainOnce();
+            fake.calls = [];
+            fake.scripts.set(x.paymentId, script);
+            await due(x.disputeId);
+            current = x.disputeId;
+            await nearHorizon(x.disputeId);
+            await shadow.drainOnce();
+            expect(fake.of(x.paymentId)).toEqual(expected);
+            expect((await workOf(x.disputeId)).closedReason).toBe('horizon');
+            expect([await answerOf(x.disputeId) !== undefined, (await observed(x.disputeId)).includes('horizon:unresolved')]).toEqual([answered, true]);
+          }
+        }, 120_000);
+
+        it('a conflict on either call, or a second, different answer, stops the intent for review; the first answer and every row stay', async () => {
+          const a = await direct();
+          fake.scripts.set(a.paymentId, { record: async () => ({ kind: 'conflict' }) });
+          const b = await direct();
+          fake.scripts.set(b.paymentId, { used: async () => ({ kind: 'conflict' }) });
+          const c = await direct();
+          const kept = randomUUID();
+          fake.scripts.set(c.paymentId, { record: async (r, commit) => { // LABELLED FIXTURE: another process stored another answer first
+            await admin.query(`INSERT INTO reliance_answer ("intentId", "relianceId", "evaluatedAt", "validUntil", attempts) VALUES ($1, $2, now(), now(), $3::jsonb)`,
+              [r.intentId, kept, JSON.stringify(r.attempts.map((refundAttemptId) => ({ refundAttemptId })))]);
+            return commit();
+          } });
+          // the SAME reliance id with any other content is a different answer too; the same content (in another order) is not
+          const variants: Array<[string, (a: Row) => Row, boolean]> = [
+            ['evaluatedAt', (a) => ({ ...a, evaluatedAt: '2026-12-01T09:59:59.000Z' }), false], ['validUntil', (a) => ({ ...a, validUntil: '2026-12-01T10:01:59.000Z' }), false],
+            ['basis', (a) => ({ ...a, attempts: a.attempts.map((s: Row) => ({ ...s, finalityBasis: 'registry_not_final' })) }), false],
+            ['certificate', (a) => ({ ...a, attempts: a.attempts.map((s: Row) => ({ ...s, certificate: { id: 'synthetic-cert', version: 1, expiresAt: null, status: 'revoked' } })) }), false],
+            ['identical, other key order', (a) => ({ ...a, attempts: a.attempts.map((s: Row) => ({ certificate: s.certificate, finalityBasis: s.finalityBasis, finality: s.finality, refundAttemptId: s.refundAttemptId })) }), true],
+          ];
+          const same: Array<[string, string, boolean]> = [];
+          for (const [label, change, accepted] of variants) {
+            const v = await directLoss();
+            await reconciliation().drainOnce();
+            fake.scripts.set(v.paymentId, { record: async (req, commit) => { // LABELLED FIXTURE: another process stored its answer first
+              const result = commit();
+              if (result.kind !== 'recorded') throw new Error('unexpected');
+              const first = change(result.answer as unknown as Row);
+              await admin.query(`INSERT INTO reliance_answer ("intentId", "relianceId", "evaluatedAt", "validUntil", attempts) VALUES ($1, $2, $3, $4, $5::jsonb)`,
+                [req.intentId, first.relianceId, first.evaluatedAt, first.validUntil, JSON.stringify(first.attempts)]);
+              return result;
+            } });
+            same.push([label, v.disputeId, accepted]);
+          }
+          await shadow.drainOnce();
+          for (const [label, disputeId, accepted] of same) {
+            expect([(await workOf(disputeId)).closedReason, await observed(disputeId)], label).toEqual(accepted ? ['acknowledged', []] : ['conflict', ['record:answer_mismatch']]);
+          }
+          expect([await observed(a.disputeId), await observed(b.disputeId), await observed(c.disputeId)]).toEqual([['record:conflict'], ['outcome:conflict'], ['record:answer_mismatch']]);
+          for (const x of [a, b, c]) expect((await workOf(x.disputeId)).closedReason).toBe('conflict');
+          expect((await answerOf(c.disputeId)).relianceId).toBe(kept);
+          const n = fake.calls.length;
+          await shadow.drainOnce();
+          expect(fake.calls).toHaveLength(n);
+        });
+
+        it('Company and Platform isolation: each intent holds only its own effect\'s Company, Platform, payment and relays; evidence naming another payment is never used', async () => {
+          await started();
+          /** LABELLED FIXTURE (triggers off, ONE transaction, so the writer\'s evidence matches): an effect of another Company, with no shared row. */
+          const foreign = async (effect: 'direct_chargeback_write_off' | 'recovery_obligation', attestedPayment?: string) => {
+            const f = { disputeId: randomUUID(), paymentId: randomUUID(), relay: randomUUID(), platformId: randomUUID() };
+            const cl = await admin.connect();
+            try {
+              await cl.query('BEGIN');
+              await cl.query('SET LOCAL session_replication_role = replica');
+              await cl.query(`INSERT INTO payment_dispute_loss ("disputeId", "paymentId", "paymentRequestId", "disputeAmount", currency, "chargebackFactId", "chargebackAmount", "chargebackCurrency", "lostAt", source, "captureBasis")
+                VALUES ($1, $2, gen_random_uuid(), 100, 'TND', gen_random_uuid(), 100, 'TND', now(), 'reconciliation', 'settling_capture')`, [f.disputeId, f.paymentId]);
+              await cl.query(`INSERT INTO loss_effect_attestation ("disputeId", effect, "paymentId", "captureBasis", "clearRelays", "clearedByRead", "paymentReadStartedAt", xact, "recordedAt", "evidenceVersion")
+                VALUES ($1, $2, $3, 'settling_capture', ARRAY[$4::uuid], ARRAY[$4::uuid], now(), pg_current_xact_id(), now(), 2)`, [f.disputeId, effect, attestedPayment ?? f.paymentId, f.relay]);
+              if (effect === 'direct_chargeback_write_off') {
+                await cl.query(`INSERT INTO financial_loss (kind, "evidenceKey", "companyId", "paymentId", "disputeId", amount, currency) VALUES ('direct_chargeback_write_off', gen_random_uuid(), $1, $2, $3, 100, 'TND')`,
+                  [OTHER_COMPANY, f.paymentId, f.disputeId]);
+              } else {
+                await cl.query(`INSERT INTO recovery_obligation ("disputeId", "assistanceRequestId", "purchaseId", "organizationId", "companyId", "platformId", "baseAmount", currency)
+                  VALUES ($1, gen_random_uuid(), gen_random_uuid(), gen_random_uuid(), $2, $3, 100, 'TND')`, [f.disputeId, OTHER_COMPANY, f.platformId]);
+              }
+              await cl.query('COMMIT');
+            } finally {
+              cl.release(true);
+            }
+            return f;
+          };
+          const mine = [await direct(), await assisted()];
+          const theirs = [await foreign('direct_chargeback_write_off'), await foreign('recovery_obligation')];
+          const crossed = [await foreign('direct_chargeback_write_off', mine[0]!.paymentId), await foreign('recovery_obligation', mine[1]!.paymentId)];
+          await shadow.drainOnce();
+          expect(await intentOf(mine[0]!.disputeId)).toMatchObject({ companyId: COMPANY, platformId: null, paymentId: mine[0]!.paymentId, attempts: [mine[0]!.relay] });
+          expect(await intentOf(mine[1]!.disputeId)).toMatchObject({ companyId: COMPANY, platformId: PLATFORM, paymentId: mine[1]!.paymentId, attempts: [mine[1]!.relay] });
+          expect(await intentOf(theirs[0]!.disputeId)).toMatchObject({ basis: 'derived', companyId: OTHER_COMPANY, platformId: null, paymentId: theirs[0]!.paymentId, attempts: [theirs[0]!.relay] });
+          expect(await intentOf(theirs[1]!.disputeId)).toMatchObject({ basis: 'derived', companyId: OTHER_COMPANY, platformId: theirs[1]!.platformId, paymentId: theirs[1]!.paymentId, attempts: [theirs[1]!.relay] });
+          for (const x of [...mine, ...theirs]) {
+            expect(fake.calls.filter((c) => c.call === 'record' && c.paymentId === x.paymentId).map((c) => [c.request!.disputeId, c.request!.attempts])).toEqual([[x.disputeId, [x.relay]]]);
+          }
+          for (const x of crossed) expect([(await intentOf(x.disputeId)).basis, fake.calls.filter((c) => c.request?.disputeId === x.disputeId)]).toEqual(['unattributed', []]);
+          expect(JSON.stringify(fake.calls)).not.toMatch(new RegExp([COMPANY, OTHER_COMPANY, PLATFORM, theirs[1]!.platformId].join('|'))); // no Company or Platform crosses
+        });
+
+        it('while Payment does not answer, the shadow holds no transaction, snapshot or lock, waits behind no one, and both financial writers commit', async () => {
+          const x = await direct();
+          let release!: () => void;
+          const held = new Promise<void>((r) => { release = r; });
+          let entered!: () => void;
+          const inside = new Promise<void>((r) => { entered = r; });
+          fake.scripts.set(x.paymentId, { record: async (_r, commit) => { entered(); await held; return commit(); } });
+          const pass = shadow.drainOnce();
+          try {
+            await inside;
+            const sessions = (await admin.query(`SELECT a.pid, a.state, a.xact_start, a.backend_xid, a.backend_xmin, (SELECT count(*)::int FROM pg_locks l WHERE l.pid = a.pid) AS locks
+              FROM pg_stat_activity a WHERE a.application_name = $1 AND a.usename = $2`, [RELIANCE_SHADOW_APPLICATION, role])).rows as Row[];
+            expect(sessions.length).toBeGreaterThanOrEqual(1); // the shadow's own connections are really the ones observed
+            expect(sessions.length).toBeLessThanOrEqual(2); // at most ONE per worker
+            for (const s of sessions) expect(s).toMatchObject({ state: 'idle', xact_start: null, backend_xid: null, backend_xmin: null, locks: 0 });
+            const d = await directLoss();
+            await reconciliation().drainOnce();
+            expect(await count('SELECT count(*) AS n FROM financial_loss WHERE "disputeId" = $1', [d.disputeId])).toBe(1);
+            const a = await assistedLossOf();
+            expect(await recovery().visit(a.disputeId)).toBe('opened');
+            expect(fake.of(x.paymentId)).toEqual(['capability', 'record']); // still waiting
+          } finally {
+            release();
+            await pass;
+          }
+          expect((await workOf(x.disputeId)).closedReason).toBe('acknowledged');
+        });
+
+        it('bounded: one pass derives and sends at most 20 intents, one after another, and a slow or failing one does not stop the rest', async () => {
+          await started();
+          for (let i = 0; i < 6; i += 1) await Promise.all([shadow.drainOnce(), shadow2.drainOnce()]); // nothing is left due
+          fake.calls = [];
+          // LABELLED FIXTURE (triggers off): 25 effects, each in its own transaction with its own evidence
+          const payments: string[] = [];
+          for (let i = 0; i < 25; i += 1) {
+            const paymentId = randomUUID();
+            payments.push(paymentId);
+            const cl = await admin.connect();
+            try {
+              await cl.query('BEGIN');
+              await cl.query('SET LOCAL session_replication_role = replica');
+              const disputeId = randomUUID();
+              await cl.query(`INSERT INTO loss_effect_attestation ("disputeId", effect, "paymentId", "captureBasis", "clearRelays", "clearedByRead", "paymentReadStartedAt", xact, "recordedAt", "evidenceVersion")
+                VALUES ($1, 'direct_chargeback_write_off', $2, 'settling_capture', '{}', '{}', now(), pg_current_xact_id(), now(), 2)`, [disputeId, paymentId]);
+              await cl.query(`INSERT INTO financial_loss (kind, "evidenceKey", "companyId", "paymentId", "disputeId", amount, currency) VALUES ('direct_chargeback_write_off', gen_random_uuid(), $1, $2, $3, 100, 'TND')`,
+                [COMPANY, paymentId, disputeId]);
+              await cl.query('COMMIT');
+            } finally {
+              cl.release(true);
+            }
+          }
+          let active = 0;
+          let most = 0;
+          for (const [i, p] of payments.entries()) {
+            fake.scripts.set(p, { record: async (_r, commit) => {
+              active += 1;
+              most = Math.max(most, active);
+              await new Promise((r) => setTimeout(r, 2));
+              active -= 1;
+              if (i === 0) throw new Error('a bug in one intent');
+              return commit();
+            } });
+          }
+          const recorded = () => new Set(fake.calls.filter((c) => c.call === 'record' && payments.includes(c.paymentId)).map((c) => c.paymentId)).size;
+          await shadow.drainOnce();
+          expect(recorded()).toBe(20);
+          await shadow.drainOnce();
+          expect([recorded(), most]).toEqual([25, 1]);
+          expect(await count(`SELECT count(*) AS n FROM reliance_work w JOIN reliance_intent i ON i.id = w."intentId" WHERE i."paymentId" = ANY ($1::uuid[]) AND w."closedReason" = 'acknowledged'`, [payments])).toBe(24);
+        });
+
+        it('NEGATIVE CONTROL: both effects are identical with the shadow off, healthy, refused by Payment in every way, failing, unable to write, and locked out of its own tables', async () => {
+          const outcomeOf = async (disputeId: string) => ({
+            losses: (await admin.query(`SELECT kind, amount::int, currency, "companyId" FROM financial_loss WHERE "disputeId" = $1`, [disputeId])).rows,
+            obligations: (await admin.query(`SELECT status, "baseAmount"::int AS base, currency, "companyId", "platformId" FROM recovery_obligation WHERE "disputeId" = $1`, [disputeId])).rows,
+            attestations: (await admin.query(`SELECT a.effect, a."evidenceVersion", cardinality(a."clearRelays") AS relays, billing_loss_effect_reliance_status(a.id) AS status FROM loss_effect_attestation a WHERE a."disputeId" = $1`, [disputeId])).rows,
+            evidence: (await admin.query('SELECT answer, finality FROM loss_effect_reliance WHERE "disputeId" = $1', [disputeId])).rows,
+            effects: (await admin.query('SELECT outcome, reason FROM dispute_loss_effect WHERE "disputeId" = $1', [disputeId])).rows,
+            reviews: (await admin.query('SELECT reason FROM recovery_review WHERE "disputeId" = $1', [disputeId])).rows,
+            refusals: (await admin.query('SELECT effect FROM loss_effect_freshness_refusal WHERE "disputeId" = $1', [disputeId])).rows,
+            audits: (await admin.query(`SELECT o.name FROM outbox o WHERE o.payload->'resource'->>'id' IN (SELECT id::text FROM financial_loss WHERE "disputeId" = $1 UNION ALL SELECT id::text FROM recovery_obligation WHERE "disputeId" = $1) ORDER BY 1`, [disputeId])).rows,
+          });
+          /** Both real writers, with `during` started first and still running while they decide and commit. */
+          const run = async (during: () => Promise<unknown>, script?: Script) => {
+            const d = await directLoss();
+            const a = await assistedLossOf();
+            if (script) for (const p of [d.paymentId, a.paymentId]) fake.scripts.set(p, script);
+            const shadowing = during();
+            await reconciliation().drainOnce();
+            expect(await recovery().visit(a.disputeId)).toBe('opened');
+            await shadowing;
+            const atCommit = [await outcomeOf(d.disputeId), await outcomeOf(a.disputeId)];
+            await shadow2.drainOnce().catch(() => undefined); // the shadow's own handling of these two effects, whatever happens to it
+            const after = [await outcomeOf(d.disputeId), await outcomeOf(a.disputeId)];
+            expect(after).toEqual(atCommit); // nothing the shadow did afterwards changed anything financial
+            return { outcome: after, payments: [d.paymentId, a.paymentId], disputes: [d.disputeId, a.disputeId] };
+          };
+          await started();
+          const off = (await run(async () => undefined, { capability: 'not_advertised' })).outcome;
+          expect([off[0]!.losses.length, off[0]!.audits.length, off[1]!.obligations.length, off[1]!.audits.length, off[0]!.evidence.length]).toEqual([1, 1, 1, 1, 1]); // the control really wrote both effects
+          const pass = () => shadow.drainOnce();
+          const failures: Script[] = [
+            {}, ...(['not_advertised', 'unknown_version', 'denied', 'not_found', 'temporary', 'unrecognized'] as const).map((capability): Script => ({ capability })),
+            ...([{ kind: 'conflict' }, { kind: 'not_clean', reason: 'refund_evidence' }, { kind: 'not_clean', reason: 'attempt_live' }, { kind: 'denied' }, { kind: 'not_found' }, { kind: 'temporary' },
+              { kind: 'unrecognized' }] as RelianceRecordResult[]).map((r): Script => ({ record: async () => r })),
+            { record: async () => { throw new Error('the client broke'); } }, { used: async () => ({ kind: 'conflict' }) }, { used: async () => { throw new Error('the client broke'); } },
+          ];
+          for (const [i, script] of failures.entries()) {
+            const r = await run(pass, script);
+            expect(r.outcome, `failure ${i}`).toEqual(off);
+            for (const p of r.payments) expect(fake.of(p).length, `failure ${i} was really exercised`).toBeGreaterThan(0);
+          }
+          // every write to every shadow table fails
+          await admin.query(`CREATE FUNCTION p1_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected: the shadow cannot write'; END $$`);
+          for (const table of TABLES) await admin.query(`CREATE TRIGGER zz_p1_refuse BEFORE INSERT OR UPDATE ON ${table} FOR EACH ROW EXECUTE FUNCTION p1_refuse()`);
+          try {
+            const r = await run(() => shadow.drainOnce().catch(() => undefined));
+            expect(r.outcome).toEqual(off);
+            expect(await intentOf(r.disputes[0]!)).toBeUndefined(); // it really could not write
+          } finally {
+            for (const table of TABLES) await admin.query(`DROP TRIGGER zz_p1_refuse ON ${table}`);
+            await admin.query('DROP FUNCTION p1_refuse()');
+          }
+          // every shadow table is locked exclusively while both effects are written
+          const locker = await admin.connect();
+          try {
+            await locker.query('BEGIN');
+            await locker.query(`LOCK TABLE ${TABLES.join(', ')} IN ACCESS EXCLUSIVE MODE`);
+            let lockedOut: Row | null = null;
+            const r = await run(() => shadow.drainOnce().catch((e: unknown) => { lockedOut = e as Row; }));
+            expect(r.outcome).toEqual(off);
+            expect(lockedOut).toMatchObject({ code: '55P03' }); // lock_timeout: it gave up by itself
+          } finally {
+            await locker.query('ROLLBACK');
+            locker.release();
+          }
+        }, 180_000);
+
+        it('a settlement\'s row locks never hold the shadow, and the shadow\'s role cannot lock or write a financial row at all', async () => {
+          const x = await assisted();
+          const d = await direct();
+          const c = await admin.connect();
+          try {
+            await c.query('BEGIN');
+            await c.query('SELECT 1 FROM recovery_obligation WHERE "disputeId" = $1 FOR UPDATE', [x.disputeId]);
+            await c.query('SELECT 1 FROM financial_loss WHERE "disputeId" = $1 FOR UPDATE', [d.disputeId]);
+            await c.query('SELECT 1 FROM payment_dispute_loss WHERE "disputeId" = ANY ($1::uuid[]) FOR UPDATE', [[x.disputeId, d.disputeId]]);
+            await shadow.drainOnce();
+            for (const y of [x, d]) expect((await workOf(y.disputeId)).closedReason).toBe('acknowledged'); // derived and sent while every row was locked
+          } finally {
+            await c.query('ROLLBACK');
+            c.release();
+          }
+          for (const table of ['financial_loss', 'recovery_obligation', 'loss_effect_attestation', 'payment_dispute_loss']) {
+            for (const sql of [`SELECT 1 FROM ${table} LIMIT 1 FOR UPDATE`, `SELECT 1 FROM ${table} LIMIT 1 FOR SHARE`, `SELECT 1 FROM ${table} LIMIT 1 FOR KEY SHARE`, `DELETE FROM ${table}`]) {
+              await expect(dbs[0]!.query(sql), sql).rejects.toMatchObject({ code: '42501' });
+            }
+          }
+          await expect(dbs[0]!.query('SELECT 1 FROM outbox LIMIT 1')).rejects.toMatchObject({ code: '42501' }); // it cannot even read an event
+        });
+
+        it('the database keeps every record: only the dispute and effect are supplied, answers belong to their own request, closed work and first requests never change, nothing is deleted', async () => {
+          const x = await direct();
+          const y = await direct();
+          fake.scripts.set(y.paymentId, { capability: 'not_advertised' });
+          await shadow.drainOnce();
+          const [xi, yi] = [(await intentOf(x.disputeId)).id as string, (await intentOf(y.disputeId)).id as string];
+          const refused = async (sql: string, params: unknown[], expected: Row) => expect(admin.query(sql, params), sql).rejects.toMatchObject(expected);
+          for (const [column, value] of [['id', randomUUID()], ['"companyId"', OTHER_COMPANY], ['"paymentId"', x.paymentId], ['basis', 'derived'], ['"attestationId"', randomUUID()], ['attempts', '{}'], ['"effectAt"', '2026-01-01']]) {
+            await refused(`INSERT INTO reliance_intent ("disputeId", effect, ${column}) VALUES ($1, 'direct_chargeback_write_off', $2)`, [randomUUID(), value], { constraint: 'reliance_intent_supplied' });
+          }
+          await refused(`INSERT INTO reliance_intent ("disputeId", effect) VALUES ($1, 'direct_chargeback_write_off')`, [x.disputeId], { constraint: 'reliance_intent_once' });
+          const answerSql = `INSERT INTO reliance_answer ("intentId", "relianceId", "evaluatedAt", "validUntil", attempts) VALUES ($1, gen_random_uuid(), now(), now(), $2::jsonb)`;
+          await refused(answerSql, [yi, JSON.stringify([{ refundAttemptId: y.relay }])], { constraint: 'reliance_answer_intent' }); // no request was ever started
+          await admin.query('UPDATE reliance_work SET "firstRequestStartedAt" = $2 WHERE "intentId" = $1', [yi, '2020-01-01']);
+          expect(((await workOf(y.disputeId)).firstRequestStartedAt as Date).getFullYear()).toBeGreaterThan(2020); // the database's clock, never the caller's
+          await refused(answerSql, [yi, JSON.stringify([{ refundAttemptId: x.relay }])], { constraint: 'reliance_answer_intent' }); // another intent's attempts
+          await refused(`UPDATE reliance_work SET "firstRequestStartedAt" = NULL WHERE "intentId" = $1`, [yi], { constraint: 'reliance_work_immutable' });
+          await refused(`UPDATE reliance_work SET "firstRequestStartedAt" = now() WHERE "intentId" = $1`, [yi], { constraint: 'reliance_work_immutable' });
+          await refused(`UPDATE reliance_work SET "nextAt" = now() - interval '1 day' WHERE "intentId" = $1`, [yi], { constraint: 'reliance_work_immutable' });
+          await refused(`UPDATE reliance_work SET "closedReason" = 'acknowledged' WHERE "intentId" = $1`, [yi], { constraint: 'reliance_work_acknowledged' });
+          await refused(`INSERT INTO reliance_outcome_ack ("intentId", "relianceId", "outcomeAcceptedAt") SELECT $1, "relianceId", now() FROM reliance_answer WHERE "intentId" = $2`, [yi, xi], { constraint: 'reliance_outcome_ack_answer' });
+          for (const sql of [`UPDATE reliance_work SET "closedReason" = NULL WHERE "intentId" = $1`, `UPDATE reliance_work SET tries = tries + 1 WHERE "intentId" = $1`]) await refused(sql, [xi], { constraint: 'reliance_work_immutable' });
+          await refused(`INSERT INTO reliance_observation ("intentId", step, class, hour) VALUES ($1, 'record', 'temporary', now())`, [xi], { constraint: 'reliance_observation_supplied' });
+          await refused(`INSERT INTO reliance_observation ("intentId", step, class) VALUES ($1, 'record', 'free text')`, [xi], { constraint: 'reliance_observation_class' });
+          for (const table of TABLES) {
+            for (const sql of [`DELETE FROM ${table}`, `TRUNCATE ${table} CASCADE`, ...(table === 'reliance_work' ? [] : [`UPDATE ${table} SET ${table === 'reliance_shadow_start' ? 'singleton = singleton' : table === 'reliance_intent' ? 'id = id' : '"intentId" = "intentId"'}`])]) {
+              await refused(sql, [], { code: '23514' });
+              await expect(dbs[0]!.query(sql), sql).rejects.toMatchObject({ code: '42501' });
+            }
+          }
+          await expect(dbs[0]!.query(`UPDATE reliance_work SET "intentId" = "intentId"`)).rejects.toMatchObject({ code: '42501' }); // only its progress columns
+        });
+
+        it('isolation (source and catalog): nothing financial imports, reads or is touched by the shadow, and no foreign key or trigger reaches an existing table', async () => {
+          const src = fileURLToPath(new URL('../src', import.meta.url));
+          const files = (readdirSync(src, { recursive: true }) as string[]).filter((f) => f.endsWith('.ts') && !f.endsWith('.spec.ts'));
+          const text = (f: string) => readFileSync(join(src, f), 'utf8');
+          const inside = (f: string) => f.startsWith('reliance-shadow/');
+          expect(files.filter((f) => !inside(f) && /reliance-shadow|RelianceShadow|PAYMENT_RELIANCE_CLIENT/.test(text(f)))).toEqual(['app.module.ts']);
+          expect(files.filter((f) => !inside(f) && new RegExp(`\\b(${TABLES.join('|')})\\b|relianceContractVersion`).test(text(f)))).toEqual([]);
+          const imports = files.filter(inside).flatMap((f) => [...text(f).matchAll(/from '(\.\.\/[^']+)'/g)].map((m) => m[1]!));
+          expect([...new Set(imports)].sort()).toEqual(['../config/billing-config.js', '../refunds/payment-refund-client.js']); // the latter for two constant lists only
+          expect(text('reliance-shadow/payment-reliance-client.ts')).toMatch(/import \{ PAYMENT_CERTIFICATE_STATUSES, PAYMENT_FINALITY_BASES \} from '\.\.\/refunds/);
+          expect(files.filter((f) => inside(f) && /FinancialWorkerGate|ReadinessRegistry\b(?!:)/.test(text(f).replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '')))).toEqual([]);
+          const q = async (sql: string) => (await admin.query(sql, [TABLES])).rows.map((r: Row) => r.n as string);
+          expect(await q(`SELECT p.proname AS n FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace AND p.prosrc ~ ('\\m(' || array_to_string($1::text[], '|') || ')\\M') ORDER BY 1`))
+            .toEqual(['billing_reliance_answer_guard', 'billing_reliance_intent_guard', 'billing_reliance_intent_work', 'billing_reliance_work_guard']);
+          expect(await q(`SELECT DISTINCT conrelid::regclass::text || '>' || confrelid::regclass::text AS n FROM pg_constraint WHERE contype = 'f'
+            AND (conrelid::regclass::text = ANY ($1) OR confrelid::regclass::text = ANY ($1)) ORDER BY 1`))
+            .toEqual(['reliance_answer>reliance_intent', 'reliance_observation>reliance_intent', 'reliance_outcome_ack>reliance_answer', 'reliance_work>reliance_intent']);
+          expect(await q(`SELECT DISTINCT t.tgrelid::regclass::text AS n FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid
+            WHERE NOT t.tgisinternal AND (p.proname LIKE 'billing_reliance_%' OR t.tgname LIKE 'reliance_%') AND t.tgrelid::regclass::text <> ALL ($1)`)).toEqual([]);
+        });
+
+        it('off by default and refused in production; when enabled it runs beside the application, with its own pool, and cannot make it unready', async () => {
+          expect(() => t.app.get(RelianceShadowService, { strict: false })).toThrow(); // this suite's whole application: no shadow
+          const config = t.app.get<BillingConfig>(BILLING_CONFIG, { strict: false });
+          expect(config.relianceShadow).toBe(false);
+          for (const c of [config, { ...config, isProduction: true, relianceShadow: true }, { ...config, isProduction: true }]) expect(RelianceShadowModule.register(c)).toEqual({ module: RelianceShadowModule });
+          const enabled = RelianceShadowModule.register({ ...config, relianceShadow: true });
+          expect([enabled.providers!.length, enabled.exports, enabled.controllers, enabled.imports, enabled.global]).toEqual([4, undefined, undefined, undefined, undefined]);
+          const on = await createTestApp({ databaseUrl: db.url, env: { BILLING_RELIANCE_SHADOW: 'true' }, paymentRelianceClient: fake });
+          try {
+            const own = on.app.get<DbService>(RELIANCE_SHADOW_DB, { strict: false });
+            const main = on.app.get(DbService, { strict: false });
+            expect([own === main, own.poolMax, on.app.get(RelianceShadowService, { strict: false }) instanceof RelianceShadowService]).toEqual([false, 1, true]);
+            vi.spyOn(own, 'query').mockRejectedValue(new Error('the shadow\'s database is down'));
+            vi.spyOn(own, 'tx').mockRejectedValue(new Error('the shadow\'s database is down'));
+            vi.spyOn(own, 'ping').mockRejectedValue(new Error('the shadow\'s database is down'));
+            await expect(on.app.get(RelianceShadowService, { strict: false }).drainOnce()).rejects.toThrow('down');
+            await request(on.app.getHttpServer()).get('/ready').expect(200);
+          } finally {
+            vi.restoreAllMocks();
+            await on.app.close();
+          }
         });
       });
 
