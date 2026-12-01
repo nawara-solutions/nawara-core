@@ -49,7 +49,7 @@ BEGIN
   RETURN NEW;
 END $$;
 
--- 0055's refusal, with the payment lock first and, LAST (after every lock), the freshness of this transaction's attestation against the statement clock
+-- 0055's refusal, with the payment lock first and, LAST (after every lock), the freshness of this transaction's attestation against the wall clock
 CREATE OR REPLACE FUNCTION billing_loss_effect_refusal(p_dispute uuid, p_effect text) RETURNS text LANGUAGE plpgsql VOLATILE AS $$
 DECLARE fresh boolean;
 BEGIN

@@ -4991,7 +4991,7 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
         finalityReads.answers.delete(q.paymentId);
       });
 
-      // ─── Core V2 R3-F2 B-2 (migration 0059): the 120 s rule enforced again at the money-effect check, after the payment, capture-loss and relay locks ───
+      // ─── Core V2 R3-F2 B-2 (migration 0059): the 120 s rule enforced again at the money-effect check, after the payment and relay locks ───
       describe('R3-F2 B-2 freshness hardening (database-clock read start, payment lock, effect-time re-check)', () => {
         const waitersOf = (pid: number) => count('SELECT count(*) AS n FROM pg_stat_activity WHERE $1::int = ANY (pg_blocking_pids(pid))', [pid]);
         /** What the database holds for one loss: write-offs or obligations, attestations, their audit intents, B-1c observations. */
