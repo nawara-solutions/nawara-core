@@ -3,7 +3,10 @@ import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import request from 'supertest';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { DbService, generateServiceToken, kitMigrationsDir, runMigrations, type AuthClient, type AuthIdentity } from '@nawara/service-kit';
+import { DbService, OutboxRelayService, generateServiceToken, kitMigrationsDir, runMigrations, type AuthClient, type AuthIdentity } from '@nawara/service-kit';
+import { AttemptResolver } from '../src/attempts/attempt-resolver.js';
+import { CaptureReconciler } from '../src/payments/capture-reconciler.js';
+import { ExpirySweeper } from '../src/payments/expiry-sweeper.js';
 import type { ProviderCapabilities } from '../src/providers/provider.port.js';
 import { certificateContent, certificateFingerprint, type RefundCapabilityCertificate, type RefundCapabilityContext } from '../src/providers/refund-capabilities.js';
 import { SimulationPaymentProvider } from '../src/providers/simulation-provider.js';
@@ -11,6 +14,7 @@ import { RefundWorker } from '../src/refunds/refund-worker.js';
 import { RefundResponseRecovery } from '../src/refunds/refund-dispatch-decision.js';
 import { RefundFinalityService } from '../src/refunds/refund-finality.service.js';
 import type { OwnerCompanyAuthority, VerifiedOwner } from '../src/disputes/owner-company.authority.js';
+import { WebhookRetriever } from '../src/webhooks/webhook-retrier.js';
 import { TEST_PLATFORM, createTestApp, type TestApp } from './support/app.js';
 import { describeWithEnv } from './support/env.js';
 import { startFakeReceiptServer, type FakeReceiptServer } from './support/fake-receipts.js';
@@ -547,6 +551,13 @@ describeWithEnv('Core V2 R3-F2: PAY-08 finality visibility and refusal detail â€
   // Core V2 R3-F2 B-1a (the Owner's GO of 2026-12-01; design Revision 10). CHARACTERIZATION of known limits, not approved behaviour. Barriers are database
   // lock state and times are derived from the database; nothing waits for time to pass.
   describe('B-1a: what the certificate lock and expiry do NOT order (known limits)', () => {
+    // every timed writer of both instances is stopped and drained for this block only (the refund workers never start in this suite), then started again
+    const timedWriters = () => [t, t2].flatMap((x) => [x.app.get(ExpirySweeper), x.app.get(AttemptResolver), x.app.get(CaptureReconciler), x.app.get(WebhookRetriever),
+      x.app.get(OutboxRelayService).relay]);
+    beforeAll(async () => {
+      expect(await Promise.all(timedWriters().map((w) => w.stop()))).not.toContain('timeout');
+    });
+    afterAll(() => timedWriters().forEach((w) => w.start()));
     const CAPABILITY_LOCK = `locktype = 'advisory' AND objsubid = 1 AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
       AND ((classid::bigint << 32) | objid::bigint) = refund_capability_lock_key()`;
     const lockCount = async (mode: string, granted: boolean) =>
@@ -560,22 +571,25 @@ describeWithEnv('Core V2 R3-F2: PAY-08 finality visibility and refusal detail â€
         .set('x-simulation-signature', createHmac('sha256', SECRET).update(raw).digest('hex')).send(raw.toString('utf8'))).status;
       const eventOf = () => one(`SELECT id, state FROM webhook_event WHERE "providerTransactionId" = $1`, [ref]);
       const factOf = () => one(`SELECT id, "paymentId", "refundAttemptId" FROM provider_transaction_fact WHERE kind = 'refund' AND "providerTxnId" = $1`, [ref]);
-      /** The write finishes, or the database shows someone waiting for the certificate lock; whichever is observed first decides. */
+      const started: Promise<unknown>[] = []; // every write this test starts; all are settled after PAY-08 released its lock, whatever happened
+      /**
+       * The write finishes, or the database shows someone waiting for the certificate lock; whichever is observed first decides. Neither within the
+       * bound (for example a wait on ANOTHER lock) throws, so PAY-08's transaction unwinds instead of waiting for a write that waits for it.
+       */
       const committedOrBlocked = async <T>(write: Promise<T>): Promise<T | 'blocked'> => {
         let settled = false;
         const done = write.finally(() => { settled = true; });
+        started.push(done);
+        done.catch(() => undefined); // awaited below or settled in `finally`: never unhandled
         for (let i = 0; i < 20_000 && !settled; i++) {
-          if ((await lockCount('ShareLock', false)) + (await lockCount('ExclusiveLock', false)) > 0) {
-            done.catch(() => undefined); // it ends once the read below releases the lock
-            return 'blocked';
-          }
+          if ((await lockCount('ShareLock', false)) + (await lockCount('ExclusiveLock', false)) > 0) return 'blocked';
         }
+        if (!settled) throw new Error('the write neither committed nor waited for the certificate lock');
         return done;
       };
       const finality = t.app.get(RefundFinalityService);
       const original = finality.evidenceAfterFailure.bind(finality);
       const seen: Row = {};
-      let revocation: Promise<unknown> | null = null;
       const spy = vi.spyOn(finality, 'evidenceAfterFailure').mockImplementation(async (q, a) => {
         const state = await original(q, a); // PAY-08's last evidence read is done; its transaction, and the shared lock, are still open
         seen.held = await lockCount('ShareLock', true);
@@ -588,7 +602,8 @@ describeWithEnv('Core V2 R3-F2: PAY-08 finality visibility and refusal detail â€
           seen.fact = await factOf();
         }
         if (seen.redelivery === 200) {
-          revocation = revoke();
+          const revocation = revoke();
+          started.push(revocation);
           revocation.catch(() => undefined);
           for (let i = 0; i < 20_000 && (await lockCount('ExclusiveLock', false)) === 0; i++);
           seen.revocationWaits = await lockCount('ExclusiveLock', false);
@@ -601,9 +616,10 @@ describeWithEnv('Core V2 R3-F2: PAY-08 finality visibility and refusal detail â€
         answer = await certified(() => entryOf(c.paymentId, c.attemptId));
       } finally {
         spy.mockRestore();
+        seen.settled = (await Promise.allSettled(started)).map((x) => x.status);
       }
-      await (revocation as Promise<unknown> | null);
-      expect(seen).toMatchObject({ held: 1, notification: 200, eventCommitted: true, redelivery: 200, fact: { paymentId: null, refundAttemptId: null }, revocationWaits: 1, heldAfter: 1 });
+      expect(seen).toMatchObject({ held: 1, notification: 200, eventCommitted: true, redelivery: 200, fact: { paymentId: null, refundAttemptId: null }, revocationWaits: 1, heldAfter: 1,
+        settled: ['fulfilled', 'fulfilled', 'fulfilled'] });
       expect(answer, 'stated after the fact had committed').toMatchObject({ state: 'none', finality: 'certified_final' });
       await unrevoke(); // LABELLED FIXTURE: so only the committed fact can explain the next answer
       expect(await certified(() => entryOf(c.paymentId, c.attemptId))).toMatchObject({ state: 'unmatched_fact', finality: 'not_final', finalityBasis: 'evidence_unresolved' });
@@ -634,14 +650,21 @@ describeWithEnv('Core V2 R3-F2: PAY-08 finality visibility and refusal detail â€
           spy.mockRestore();
         }
       };
-      /** Every row of every table of this disposable database, the outbox included. */
+      /** Every row of every table of this disposable database, the outbox included, in ONE consistent read-only snapshot. */
       const everything = async () => {
-        const { rows } = await admin.query(`SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'p') ORDER BY relname`);
-        const all: Record<string, string> = {};
-        for (const { relname } of rows as { relname: string }[]) {
-          all[relname] = (await one(`SELECT count(*) || ':' || coalesce(md5(string_agg(x::text, '|' ORDER BY x::text)), '-') AS v FROM "${relname}" x`)).v as string;
+        const c = await admin.connect();
+        try {
+          await c.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
+          const { rows } = await c.query(`SELECT relname FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind IN ('r', 'p') ORDER BY relname`);
+          const all: Record<string, string> = {};
+          for (const { relname } of rows as { relname: string }[]) {
+            all[relname] = (await c.query(`SELECT count(*) || ':' || coalesce(md5(string_agg(x::text, '|' ORDER BY x::text)), '-') AS v FROM "${relname}" x`)).rows[0].v as string;
+          }
+          await c.query('COMMIT');
+          return all;
+        } finally {
+          c.release(true);
         }
-        return all;
       };
       const before = await everything();
       expect(Object.keys(before)).toEqual(expect.arrayContaining(['outbox', 'refund_attempt_failure_finality', 'refund_capability_revocation']));

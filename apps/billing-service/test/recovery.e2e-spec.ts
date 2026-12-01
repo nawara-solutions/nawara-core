@@ -4329,11 +4329,12 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
             await effect.query('BEGIN');
             const readAt = (await effect.query(boundary)).rows[0].at as string;
             const [effectPid, holderPid] = [await pidOf(effect), await pidOf(holder)];
-            const waiting = effect.query('SELECT billing_assistance_organization_lock($1)', [ORG]); // the recovery worker's own wait, after BEGIN
+            // the recovery worker's own wait, after BEGIN (its failure is always handled, also when the session is destroyed after a failed assertion)
+            const waiting = effect.query('SELECT billing_assistance_organization_lock($1)', [ORG]).then(() => null, (e: unknown) => e);
             await blockedBy(effectPid, holderPid);
             await expect(tx(fresh, () => fresh.query(attestAt, [disputeId, [r.attemptId], readAt]))).rejects.toMatchObject(stale);
             await holder.query('COMMIT');
-            await waiting;
+            expect(await waiting).toBeNull();
             expect((await effect.query(attestAt, [disputeId, [r.attemptId], readAt])).rows).toEqual([{ olderThan120s: true }]);
             await effect.query(o.sql, o.params);
             await effect.query('COMMIT');
