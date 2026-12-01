@@ -15,6 +15,7 @@ import { ProvidersModule } from './providers/providers.module.js';
 import { RefundsModule } from './refunds/refunds.module.js';
 import { DisputesModule } from './disputes/disputes.module.js';
 import { ReconciliationModule } from './reconciliation/reconciliation.module.js';
+import { ReliancesModule } from './reliances/reliances.module.js';
 import { SimulationModule } from './simulation/simulation.module.js';
 import { WebhooksModule } from './webhooks/webhooks.module.js';
 
@@ -53,6 +54,7 @@ const config = loadPaymentConfig();
     RefundsModule.register(config),
     DisputesModule.register(config), // Core V2 S6e-D: exactly where refunds are (never production)
     ReconciliationModule.register(config), // Core V2 S6h-P: exactly where refunds are (never production)
+    ReliancesModule.register(config), // Core V2 R3-F2 M4b P0: exactly where refunds are (never production); dormant
     WebhooksModule,
     // Core V2 S4f (F-S5): the simulation harness exists only where the simulation provider is enabled; never in production routing
     ...(config.simulation && !config.isProduction ? [SimulationModule] : []),

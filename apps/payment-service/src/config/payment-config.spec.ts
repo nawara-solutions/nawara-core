@@ -338,6 +338,26 @@ describe('loadPaymentConfig', () => {
     });
   });
 
+  describe('Core V2 R3-F2 M4b P0: each payment.reliance.* operation is billing-service\'s alone, never implied, never in production', () => {
+    const producer = generateServiceToken();
+    const other = generateServiceToken();
+    const env = { ...BASE_ENV, SERVICE_TOKENS: `billing-service:${producer.digest},other-producer:${other.digest}` };
+    const policy = (billing: string[], others: string[] = ['payment.create']) =>
+      JSON.stringify({ callers: { 'billing-service': { operations: billing, allowedPlatforms: [P1] }, 'other-producer': { operations: others, allowedPlatforms: [P1] } } });
+    const prod = { ...env, ...PROD_REFERENCE, NODE_ENV: 'production', RABBITMQ_URL: 'amqp://mq:5672' };
+
+    it.each(['payment.reliance.record', 'payment.reliance.outcome', 'payment.reliance.read'])('%s: only billing-service; not in production', (op) => {
+      const granted = loadPaymentConfig({ ...env, PAYMENT_SERVICE_POLICY: policy(['payment.create', op]) }).servicePolicy.of('billing-service')!.operations;
+      expect([...granted].sort()).toEqual(['payment.create', op].sort()); // nothing else is implied
+      expect(() => loadPaymentConfig({ ...env, PAYMENT_SERVICE_POLICY: policy(['payment.create'], ['payment.create', op]) })).toThrow(/may be held only by billing-service/);
+      expect(() => loadPaymentConfig({ ...prod, PAYMENT_SERVICE_POLICY: policy(['payment.create', op]) })).toThrow(/no production configuration may hold/);
+    });
+
+    it('no wildcard', () => {
+      for (const op of ['payment.reliance', 'payment.reliance.*']) expect(() => loadPaymentConfig({ ...env, PAYMENT_SERVICE_POLICY: policy(['payment.create', op]) }), op).toThrow();
+    });
+  });
+
   describe('Core V2 S6b (R6B-1): payment.refund.create is billing-service\'s alone, never in production, and needs Payment\'s own Auth credential', () => {
     const producer = generateServiceToken();
     const other = generateServiceToken();

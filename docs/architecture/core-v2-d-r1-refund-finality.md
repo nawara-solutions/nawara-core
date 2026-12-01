@@ -484,6 +484,22 @@ The Owner's GO of 2026-12-01 (design Revision 13). Option A stays in force; Opti
 - **Unchanged:** no decision, guard, worker selection or database function other than the three reliance functions reads the rows; Option A's
   gate stays the `none` evidence state; eligibility, amounts, retries, holds and allocation are unchanged.
 
+### 4i. R3-F2 M4b P0: dormant Payment reliance records (implemented, development and simulation only; DORMANT, EVIDENCE ONLY)
+
+The Owner's GO of 2026-12-01 (design Revision 15; register PAY-17 to PAY-20). Migration `0043`. P2 and P3 are NO-GO; Option B stays disabled.
+
+- **What exists:** three append-only tables and four routes, mounted only where refunds are (never production). No policy grants the operations, no
+  service calls the routes, and no event, worker, re-evaluation or invalidation exists.
+- **Locks of a recording:** the payment row, the scope's attempt rows in id order, then the capability lock, SHARED, last (0037's order). An outcome
+  takes none of them. No network call is made in a transaction.
+- **The database enforces:** a record names its own payment's lost dispute, that dispute's capture (when stated) and failed attempts of that payment; it
+  commits only with one statement per named attempt and the validity those statements give; statements are never added later; the producer, the
+  outcome's scope and every time are derived. The first outcome is the only one, with one `used` per dispute and effect. Nothing is changed or deleted.
+- **Unknown COMMIT:** the producer repeats the same request. A stored record or outcome answers it; otherwise it is evaluated as new.
+- **Unchanged:** replacement, dispatch, finality, allocation, disputes and reconciliation never read these tables. Recording briefly locks the payment
+  and the scope's attempts like any refund command, so a concurrent refund step can wait for it but never decides differently.
+- **Rollout:** the migration first, then Payment. An older Payment ignores the tables. A rollback keeps them.
+
 ## 5. Provider certification requirements (Q3)
 
 A `provider`-scope certificate is added only by a reviewed PR that the Owner merges, with:

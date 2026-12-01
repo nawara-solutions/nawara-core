@@ -331,4 +331,24 @@ export const PAYMENT_MESSAGES = defineMessages({
     fr: "Ce paiement n'a aucune capture vérifiée à contester.",
     ar: 'لا يوجد لهذه الدفعة تحصيل موثَّق يمكن الاعتراض عليه.',
   },
+  invalidRelianceRequest: { // Core V2 R3-F2 M4b P0
+    en: 'The reliance request is invalid.',
+    fr: "La demande d'enregistrement d'appui n'est pas valide.",
+    ar: 'طلب تسجيل الاستناد غير صالح.',
+  },
+  relianceConflict: { // Core V2 R3-F2 M4b P0
+    en: 'This intent was already recorded with different content.',
+    fr: 'Cette intention est déjà enregistrée avec un contenu différent.',
+    ar: 'سُجِّلت هذه النية بالفعل بمحتوى مختلف.',
+  },
+  relianceScopeNotClean: { // Core V2 R3-F2 M4b P0
+    en: "The payment's refund attempts do not support this record; nothing was recorded.",
+    fr: "Les tentatives de remboursement de ce paiement ne permettent pas cet enregistrement ; rien n'a été enregistré.",
+    ar: 'محاولات استرداد هذه الدفعة لا تسمح بهذا التسجيل؛ لم يُسجَّل شيء.',
+  },
+  relianceOutcomeConflict: { // Core V2 R3-F2 M4b P0
+    en: 'A different final outcome is already recorded.',
+    fr: 'Un autre résultat définitif est déjà enregistré.',
+    ar: 'سُجِّلت بالفعل نتيجة نهائية مختلفة.',
+  },
 });

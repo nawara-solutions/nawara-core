@@ -40,7 +40,8 @@ export class RefundsModule {
           useValue: opts.receiptAuthority ?? new HttpReceiptAuthority({ baseUrl: config.authServiceUrl, serviceToken: refunds.authServiceToken, timeoutMs: config.authTimeoutMs }),
         },
       ],
-      exports: [RefundEvidenceService, RefundWorker, RefundAttemptService, RefundAllocationService, RefundStalledDispatchSweep, RECEIPT_AUTHORITY],
+      exports: [RefundEvidenceService, RefundWorker, RefundAttemptService, RefundAllocationService, RefundStalledDispatchSweep, RECEIPT_AUTHORITY,
+        RefundFinalityService], // Core V2 R3-F2 M4b P0: PAY-08's statement, for the dormant reliance records
     };
   }
 }
