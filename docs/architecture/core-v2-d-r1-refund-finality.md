@@ -441,6 +441,27 @@ escalation (D3) are not decided.
   uses B-0's bounded paging, including its accepted Low residual (`skip`, §4e).
 - **Deployment:** the migration first, then Billing. An older Billing records nothing, so the history is partial until every instance is updated.
 
+### 4g. R3-F2 B-2: freshness re-checked at the money-effect guard (implemented, development and simulation only)
+
+The Owner's GO and decisions of 2026-12-01 (P1 Option A stays; D1 the residual is accepted for development and simulation only; D2 the 120 s rule is
+enforced again at the effect check; D3 repeated refusals keep failing closed, no escalation; D6 stronger coordination before any real-provider Option B).
+Migration `0059` replaces four functions created by 0055 and leaves 0055's file and every other rule untouched.
+
+- **Read start:** Billing takes it from its DATABASE clock (`clock_timestamp()`, truncated down to milliseconds) immediately before asking Payment, never
+  from the process clock, and never refreshes it after the answer.
+- **Payment lock:** a transaction-scoped advisory lock keyed on the loss's payment, taken by the attestation guard (the first effect statement) and again
+  by the effect guard. Nothing else takes it. Order inside an effect transaction: the Organization lock (recovery obligation only) -> the payment lock
+  -> the movement's relays `FOR SHARE` (0049's capture-loss lock belongs to the capture ledger's own, earlier transaction). A second effect writer of the
+  same payment waits at its attestation, before its checks.
+- **Effect-time check:** after those locks, the 08 effect guards refuse a read that is missing, older than 120 s, or later than `clock_timestamp()`
+  (the wall clock; now() would stay at the transaction's start), with SQLSTATE 23514 and constraint `loss_effect_attestation_stale`. B-1b isolates and B-1c records it
+  exactly as before; the check at the attestation (from the transaction start) stays.
+- **What it does not establish:** nothing after the effect guard is re-checked (the effect row's insert, audit and outbox writes, `COMMIT`); unique-index
+  waits across different payments are not serialized; the database cannot authenticate Payment's answer; and Payment or the provider can change after
+  the read. It is a freshness condition at the database validation point, not a maximum age at commit and not proof that Payment's state is unchanged.
+- **Unchanged:** every eligibility, attestation, refusal, retry, hold, amount and allocation rule, and Option A. A competing write-off pass that loses
+  the race may still commit an unused attestation (its insert is `ON CONFLICT DO NOTHING`), as before.
+
 ## 5. Provider certification requirements (Q3)
 
 A `provider`-scope certificate is added only by a reviewed PR that the Owner merges, with:

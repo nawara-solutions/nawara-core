@@ -141,7 +141,10 @@ export class RefundEvidenceReader {
       [loss.paymentId, disputeId]);
     const relays = new Map(rows.map((r) => [r.id, r.onMovement]));
     let read: PaymentRefunds | null;
-    const readStartedAt = new Date(); // Core V2 R3: the attestation's freshness (the read starts after the loss was committed: it was selected from Billing's rows)
+    // Core V2 R3 / R3-F2 B-2: the attestation's freshness is measured from the read's start on the BILLING DATABASE clock (never this process's clock), taken
+    // once, here, before Payment is asked; it is never refreshed after the answer. Truncated DOWN to milliseconds (a JavaScript Date), so it can only look
+    // older, never fresher. The read starts after the loss was committed: the loss was selected from Billing's rows.
+    const readStartedAt = (await this.db.query<{ at: Date }>(`SELECT date_trunc('milliseconds', clock_timestamp()) AS at`)).rows[0]!.at;
     try {
       read = await this.payment.refunds(loss.paymentId);
     } catch {
