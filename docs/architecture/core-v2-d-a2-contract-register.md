@@ -1671,6 +1671,12 @@ rate-limited, states per qualifying loss Option B's hypothetical result (`would_
 unknown whenever evidence is missing, malformed, conflicting or unavailable. No decision reads either; Option A, every guard and every effect are
 unchanged; no new scope. Design: `core-v2-d-r1-refund-finality.md` §4e.
 
+**R3-F2 B-1c freshness-refusal history (dated note, 2026-12-01; the Owner's B-1c GO; observation only).** BIL-33 (additive):
+`GET /billing/admin/freshness-refusals` lists, for the Owner's own Company only (every Platform known and verified; bounded, rate-limited, not in
+production), the UTC hours in which Billing recorded at least one `loss_effect_attestation_stale` refusal of a chargeback effect (migration `0058`,
+append-only), and the effect's state now. It is incomplete evidence, never a refusal count or a cause; no financial decision reads it and it offers no
+action. 0055 and every effect rule are unchanged; no Payment call, event, audit action or new scope. Design: `core-v2-d-r1-refund-finality.md` §4f.
+
 **D-R1E Payment recovery authority (dated note, 2026-11-28; the Owner's urgent post-merge direction; DEVELOPMENT AND SIMULATION ONLY; AUTHORITY
 ONLY; pending the Owner's merge review).** Payment migration `0040`. No route, event, audit action, error code or financial rule changes.
 - Recovery of stored dispatch answers runs only as the separate `payment_refund_recovery` database role in a separate process (`npm run

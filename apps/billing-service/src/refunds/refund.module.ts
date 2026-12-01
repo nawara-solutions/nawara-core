@@ -19,6 +19,7 @@ import { RefundAuthorizationService } from './refund-authorization.service.js';
 import { RefundRelayReconciler, RefundRelayReconcilerService } from './refund-relay-reconciler.js';
 import { RefundCompletionService } from './refund-completion.service.js';
 import { RefundEffectService, RefundEffectWorkerService } from './refund-effect.service.js';
+import { FreshnessRefusalRecorder } from './freshness-refusal-recorder.js';
 import { RefundEvidenceReader } from './refund-evidence.js';
 import { FinancialSafetyCheck, FinancialSafetyCheckService, FinancialWorkerGate } from './financial-safety.js';
 
@@ -46,6 +47,8 @@ export class RefundModule {
         RefundCaseService, RefundCommandIdempotency, RefundOwnerGuard,
         // Core V2 S0-C14 items 5, 6: whether a loss's effect waits on a refund of its captured movement (local relays, then a fresh PAY-08 read)
         RefundEvidenceReader,
+        // Core V2 R3-F2 B-1c (0058): write-only observations of freshness refusals (no decision reads them)
+        FreshnessRefusalRecorder,
         // Core V2 S0-C14 item 14: the financial reconciliation safety check gates the four financial workers (not proof of no restore)
         FinancialWorkerGate, FinancialSafetyCheck, ...(refunds.reconciler === false ? [] : [FinancialSafetyCheckService]),
         // Core V2 S6b (BIL-24): the relay to Payment and its reconciler (Billing's own service token; never an Owner's bearer)
@@ -78,7 +81,8 @@ export class RefundModule {
       global: true,
       exports: [RefundRelayReconciler, RefundCompletionService, RefundEffectService, DisputeLossService, FraudHoldService, FRAUD_HOLD_RECEIPTS, FRAUD_EVIDENCE_FILES, PAYMENT_LATE_SETTLEMENT_EXPOSURE,
         PAYMENT_REFUND_CLIENT /* Core V2 S0-C11: L-4 and the contradiction cases read capture evidence */,
-        RefundEvidenceReader /* Core V2 S0-C14: recovery and reconciliation decide waiting effects */, FinancialWorkerGate, FinancialSafetyCheck], // S6f: the recovery Path B reuses both clients
+        RefundEvidenceReader /* Core V2 S0-C14: recovery and reconciliation decide waiting effects */,
+        FreshnessRefusalRecorder /* R3-F2 B-1c: the two effect workers report refusals */, FinancialWorkerGate, FinancialSafetyCheck], // S6f: the recovery Path B reuses both clients
     };
   }
 }
