@@ -4,11 +4,12 @@
 --
 --   * One payment lock per effect transaction: a transaction-scoped advisory lock keyed on the loss's payment, taken by the attestation guard (the first
 --     effect statement of both effect transactions) and again, re-entrantly, by the effect guard. Nothing else takes it: marker writers and the relay mirror
---     keep only their relay row locks. Order: the Organization lock (recovery obligation only, taken by the worker before the attestation) -> the
---     payment lock -> the capture-loss lock (0049, 07 guards) -> the movement's relays FOR SHARE (the 08 guards). A second effect writer of the same
---     payment therefore waits BEFORE its checks and before any unique-index wait on that payment.
+--     keep only their relay row locks. Order inside an effect transaction: the Organization lock (recovery obligation only, taken by the worker before
+--     the attestation, and again by recovery_obligation_05) -> the payment lock -> the movement's relays FOR SHARE (the 08 guards). (0049's capture-loss
+--     lock is taken by the capture ledger in its OWN, earlier transaction; the 07 guards only read it.) A second effect writer of the same payment
+--     therefore waits BEFORE its checks and before any unique-index wait on that payment.
 --   * The 120 s rule is enforced TWICE: as before at the attestation (against the transaction's start), and again inside the 08 effect guard, after
---     every lock above, against clock_timestamp() (the statement clock: now() and transaction_timestamp() do not advance within a transaction).
+--     every lock above, against clock_timestamp() (the wall clock, which advances even within a statement; now() and transaction_timestamp() stay at the transaction's start).
 --     A read start that is missing, older than 120 s, or later than the database clock at that point is refused with SQLSTATE 23514 and constraint
 --     `loss_effect_attestation_stale`, the refusal Billing's workers already isolate (B-1b) and record (B-1c). No timestamp is fresh by default.
 --   * What it does NOT establish: nothing after the effect guard is re-checked (the effect row's own insert, audit and outbox writes, COMMIT); a
@@ -61,7 +62,7 @@ BEGIN
                     AND a."clearRelays" = billing_loss_movement_failed_relays(p_dispute)) THEN
     RETURN 'effect_not_attested';
   END IF;
-  -- Core V2 R3-F2 B-2 (D2): the read is still at most 120 s old NOW, after the payment, capture-loss and relay locks (a missing value is never fresh)
+  -- Core V2 R3-F2 B-2 (D2): the read is still at most 120 s old NOW, after the payment and relay locks (a missing value is never fresh)
   SELECT bool_and(a."paymentReadStartedAt" >= clock_timestamp() - interval '120 seconds' AND a."paymentReadStartedAt" <= clock_timestamp()) INTO fresh
     FROM loss_effect_attestation a WHERE a."disputeId" = p_dispute AND a.effect = p_effect AND a.xact = pg_current_xact_id();
   IF fresh IS NOT TRUE THEN

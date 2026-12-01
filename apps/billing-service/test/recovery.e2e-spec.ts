@@ -5002,9 +5002,10 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
                      SELECT id::text FROM financial_loss WHERE "disputeId" = $1 UNION ALL SELECT id::text FROM recovery_obligation WHERE "disputeId" = $1)) AS audits,
                   (SELECT count(*)::int FROM loss_effect_freshness_refusal WHERE "disputeId" = $1) AS observations`, [disputeId])).rows[0] as Row;
         /**
-         * The worker's OWN read, made only just fresh enough: its start is moved 118.5 s into the past (a stalled worker), so the attestation, checked
-         * against the transaction's start, still accepts it. The test holds the payment lock until the database clock is past that start plus 120 s, so
-         * only the effect-time check can refuse it. Every wait is on database state; no timer.
+         * The worker's OWN read, made old but still fresh enough: its start is moved 110 s into the past (a stalled worker), so the attestation, checked
+         * against the transaction's start, accepts it unless that transaction starts more than 10 s after the read (a wide margin). The test holds the
+         * payment lock until the database clock is past that start plus 120 s, so only the effect-time check can refuse it. Every wait ends on database
+         * state (a lock waiter, then the database clock), never on a timer.
          */
         const delayedAtPaymentLock = async <T>(disputeId: string, paymentId: string, pass: () => Promise<T>) => {
           const starts: Date[] = [];
@@ -5012,7 +5013,7 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
           const spy = vi.spyOn(RefundEvidenceReader.prototype, 'check').mockImplementation(async function (this: RefundEvidenceReader, id: string) {
             const verdict = await check.call(this, id);
             if (id !== disputeId || !verdict.clean) return verdict;
-            const readStartedAt = new Date(verdict.readStartedAt.getTime() - 118_500);
+            const readStartedAt = new Date(verdict.readStartedAt.getTime() - 110_000);
             starts.push(readStartedAt);
             return { ...verdict, readStartedAt };
           });
@@ -5029,7 +5030,7 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
             expect(starts.length).toBeGreaterThanOrEqual(1); // the waiting-case discovery reads earlier in the same pass; the effect uses the last read
             const start = starts[starts.length - 1];
             let past = false;
-            for (let i = 0; i < 200_000 && !past; i++) past = (await one(`SELECT clock_timestamp() > $1::timestamptz + interval '120 seconds' AS p`, [start])).p as boolean;
+            for (let i = 0; i < 2_000_000 && !past; i++) past = (await one(`SELECT clock_timestamp() > $1::timestamptz + interval '120 seconds' AS p`, [start])).p as boolean;
             expect(past, 'the database clock passed the read start + 120 s').toBe(true);
             await holder.query('ROLLBACK');
             return await pending;
