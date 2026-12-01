@@ -61,7 +61,12 @@ export type ErrorCode =
   | 'provider_fact_association_invalid'
   | 'provider_fact_association_refused'
   | 'provider_fact_association_conflict'
-  | 'provider_fact_association_unresolved';
+  | 'provider_fact_association_unresolved'
+  // Core V2 R3-F2 M4b P0 (PAY-17 to PAY-20)
+  | 'invalid_reliance_request'
+  | 'reliance_conflict'
+  | 'reliance_scope_not_clean'
+  | 'reliance_outcome_conflict';
 
 /** `message`: a catalog entry (localized, ADR-0054), or a plain English string for the D10-deferred messages that echo a client value. */
 export function paymentError(status: number, code: ErrorCode, message: string | MessageTexts, params?: MessageParams): HttpException {

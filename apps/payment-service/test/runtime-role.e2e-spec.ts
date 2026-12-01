@@ -178,6 +178,12 @@ describeWithEnv('runtime database role: service runs as a non-owner, DML-only ro
         'ALTER TABLE refund_safety_escalation_exit DISABLE TRIGGER refund_safety_escalation_exit_05_guard',
         'ALTER TABLE refund_safety_escalation DISABLE TRIGGER refund_safety_escalation_05_insert_guard',
         'TRUNCATE refund_safety_escalation_exit',
+        // Core V2 R3-F2 M4b P0 (migration 0043): reliance records are never edited, deleted, truncated or unguarded by the runtime role
+        'UPDATE payment_reliance SET "validUntil" = "validUntil"',
+        'DELETE FROM payment_reliance_attempt',
+        'UPDATE payment_reliance_outcome SET outcome = outcome',
+        'TRUNCATE payment_reliance_outcome',
+        'ALTER TABLE payment_reliance DISABLE TRIGGER payment_reliance_20_complete',
       ]) {
         await expect(app.query(statement), statement).rejects.toMatchObject({ code: '42501' }); // insufficient_privilege
       }

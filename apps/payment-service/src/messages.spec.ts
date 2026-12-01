@@ -60,6 +60,10 @@ describe('PAYMENT_MESSAGES', () => {
       disputeDecisionConflict: 'This Idempotency-Key names a decision authorized by another receipt.', // Core V2 S6e-D
       disputeDecisionUnresolved: 'The authorization of this decision could not be confirmed; repeat the same request.', // Core V2 S6e-D
       invalidReconciliationRequest: 'The reconciliation request is invalid.', // Core V2 S6h
+      invalidRelianceRequest: 'The reliance request is invalid.', // Core V2 R3-F2 M4b P0
+      relianceConflict: 'This intent was already recorded with different content.', // Core V2 R3-F2 M4b P0
+      relianceScopeNotClean: "The payment's refund attempts do not support this record; nothing was recorded.", // Core V2 R3-F2 M4b P0
+      relianceOutcomeConflict: 'A different final outcome is already recorded.', // Core V2 R3-F2 M4b P0
       providerFactMatched: 'This provider fact is already matched to its payment.', // Core V2 S6h
       factAlreadyAssociated: 'This provider fact is already associated or being associated.', // Core V2 S6h
       providerFactAssociationInvalid: 'This provider fact cannot be associated with that destination.', // Core V2 S6h

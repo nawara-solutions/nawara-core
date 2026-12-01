@@ -25,7 +25,8 @@ import { ConfigError, parseCallerPolicy, policyList, type CallerPolicyMap } from
  * (an Auth receipt) as a durable refund attempt. Held only by `billing-service`, never implied (no wildcard; `payment.create` does not include
  * it), and refused in production configuration: refunds are development and simulation only.
  */
-export const PAYMENT_OPERATIONS = ['payment.create', 'payment.read', 'payment.cancel', 'payment.simulation.resolve', 'payment.create.organization_payer', 'payment.create.assisted_settlement', 'payment.refund.create', 'payment.create.recovery_settlement', 'payment.reconciliation.read'] as const;
+export const PAYMENT_OPERATIONS = ['payment.create', 'payment.read', 'payment.cancel', 'payment.simulation.resolve', 'payment.create.organization_payer', 'payment.create.assisted_settlement', 'payment.refund.create', 'payment.create.recovery_settlement', 'payment.reconciliation.read',
+  'payment.reliance.record', 'payment.reliance.outcome', 'payment.reliance.read'] as const;
 export const SIMULATION_RESOLVE_OPERATION = 'payment.simulation.resolve';
 export const ORGANIZATION_PAYER_CREATE_OPERATION = 'payment.create.organization_payer';
 export const ASSISTED_SETTLEMENT_CREATE_OPERATION = 'payment.create.assisted_settlement';
@@ -48,6 +49,15 @@ export const REFUND_CALLER = 'billing-service';
  */
 export const RECONCILIATION_READ_OPERATION = 'payment.reconciliation.read';
 export const RECONCILIATION_READ_CALLER = 'billing-service';
+/**
+ * Core V2 R3-F2 M4b P0 (register PAY-17 to PAY-19; the Owner's GO of 2026-12-01): the dormant reliance records, one operation per route. Held only
+ * by `billing-service`, never implied (by each other or anything else), no wildcard, refused in production configuration. No policy grants them yet.
+ */
+export const RELIANCE_RECORD_OPERATION = 'payment.reliance.record';
+export const RELIANCE_OUTCOME_OPERATION = 'payment.reliance.outcome';
+export const RELIANCE_READ_OPERATION = 'payment.reliance.read';
+export const RELIANCE_OPERATIONS = [RELIANCE_RECORD_OPERATION, RELIANCE_OUTCOME_OPERATION, RELIANCE_READ_OPERATION] as const;
+export const RELIANCE_CALLER = 'billing-service';
 export type PaymentOperation = (typeof PAYMENT_OPERATIONS)[number];
 
 export interface PaymentCallerPolicy {
@@ -92,6 +102,12 @@ export function parsePaymentServicePolicy(raw: string | undefined, registered: r
     if (caller !== RECONCILIATION_READ_CALLER && policy.of(caller)?.operations.has(RECONCILIATION_READ_OPERATION)) {
       throw new ConfigError(`PAYMENT_SERVICE_POLICY: ${RECONCILIATION_READ_OPERATION} may be held only by ${RECONCILIATION_READ_CALLER} (Core V2 S6h, R6H-6)`);
     }
+    // Core V2 R3-F2 M4b P0: so do the reliance records
+    for (const op of RELIANCE_OPERATIONS) {
+      if (caller !== RELIANCE_CALLER && policy.of(caller)?.operations.has(op)) {
+        throw new ConfigError(`PAYMENT_SERVICE_POLICY: ${op} may be held only by ${RELIANCE_CALLER} (Core V2 R3-F2 M4b)`);
+      }
+    }
     // Core V2 S6b (R6B-1): so does the refund relay
     if (caller !== REFUND_CALLER && policy.of(caller)?.operations.has(REFUND_CREATE_OPERATION)) {
       throw new ConfigError(`PAYMENT_SERVICE_POLICY: ${REFUND_CREATE_OPERATION} may be held only by ${REFUND_CALLER} (Core V2 S6b, R6B-1)`);
@@ -117,7 +133,8 @@ export function assertSimulationGrant(policy: CallerPolicyMap<PaymentCallerPolic
 export function assertOrganizationPayerGrant(policy: CallerPolicyMap<PaymentCallerPolicy>, isProduction: boolean): void {
   if (!isProduction) return;
   for (const caller of policy.callers()) {
-    for (const op of [ORGANIZATION_PAYER_CREATE_OPERATION, ASSISTED_SETTLEMENT_CREATE_OPERATION, RECOVERY_SETTLEMENT_CREATE_OPERATION, RECONCILIATION_READ_OPERATION]) {
+    for (const op of [ORGANIZATION_PAYER_CREATE_OPERATION, ASSISTED_SETTLEMENT_CREATE_OPERATION, RECOVERY_SETTLEMENT_CREATE_OPERATION, RECONCILIATION_READ_OPERATION,
+      ...RELIANCE_OPERATIONS]) {
       if (policy.of(caller)?.operations.has(op)) {
         throw new ConfigError(`PAYMENT_SERVICE_POLICY grants ${op}, which no production configuration may hold yet (a separate Owner decision)`);
       }
