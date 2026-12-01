@@ -3,6 +3,7 @@ import { AuthModule } from '../auth/auth.module.js';
 import type { PaymentConfig } from '../config/payment-config.js';
 import { HttpOwnerCompanyAuthority, OWNER_COMPANY_AUTHORITY, type OwnerCompanyAuthority } from '../disputes/owner-company.authority.js';
 import { RelianceOwnerController, RelianceServiceController } from './reliances.controller.js';
+import { RELIANCE_CONTRACT, RELIANCE_CONTRACT_VERSION } from './reliance-contract.js';
 import { RelianceService } from './reliance.service.js';
 
 /**
@@ -20,6 +21,7 @@ export class ReliancesModule {
       controllers: [RelianceServiceController, RelianceOwnerController],
       providers: [
         RelianceService,
+        { provide: RELIANCE_CONTRACT, useValue: RELIANCE_CONTRACT_VERSION }, // PAY-08 J: exists only where these routes are mounted
         { provide: OWNER_COMPANY_AUTHORITY, useValue: opts.ownerAuthority ?? new HttpOwnerCompanyAuthority({ baseUrl: config.authServiceUrl }) },
       ],
     };

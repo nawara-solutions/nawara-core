@@ -500,6 +500,16 @@ The Owner's GO of 2026-12-01 (design Revision 15; register PAY-17 to PAY-20). Mi
   and the scope's attempts like any refund command, so a concurrent refund step can wait for it but never decides differently.
 - **Rollout:** the migration first, then Payment. An older Payment ignores the tables. A rollback keeps them.
 
+### 4j. R3-F2 M4b: PAY-08 advertises the reliance contract (implemented, development and simulation only; CAPABILITY ONLY)
+
+The Owner's GO of 2026-12-01 (register PAY-08 J). No migration, endpoint, caller or decision.
+
+- **What it states:** `relianceContractVersion: 1`, to the payment's producer only, when the answering instance has the PAY-17 to PAY-19 routes mounted.
+  `ReliancesModule` alone provides the value, so an instance without the routes cannot state it. It is never mounted in production.
+- **What it does not state:** any permission (each route still requires its own operation, which no policy grants), migration readiness (`/ready`), or
+  anything about another instance.
+- **Why:** a 404 cannot distinguish a missing route from a proxy error or an unknown resource, so it never proves that support is missing.
+
 ## 5. Provider certification requirements (Q3)
 
 A `provider`-scope certificate is added only by a reviewed PR that the Owner merges, with:

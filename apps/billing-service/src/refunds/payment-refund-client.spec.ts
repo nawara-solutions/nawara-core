@@ -244,6 +244,22 @@ describe('HttpPaymentRefundClient.refunds: refund evidence (Core V2 S0-C14 item 
     }
   });
 
+  // Core V2 R3-F2 M4b (PAY-08 J): THIS Billing has no reliance caller. Its two PAY-08 reads are unchanged by the field, whatever its value
+  it('R3-F2 M4b compatibility: relianceContractVersion (1, an unknown or a malformed value) is ignored by both PAY-08 reads; none means support', async () => {
+    const client = new HttpPaymentRefundClient({ baseUrl: url, serviceToken: 'billing-token', timeoutMs: 500 });
+    const body = { attempts: [], refusals: [{ refundAttemptId: ATTEMPT2, refundCaseId: CASE, code: 'refund_in_progress' }], authorizations: [authorization()], unallocatedFacts: [],
+      observationConflicts: [], failedAttemptEvidence: [{ refundAttemptId: ATTEMPT, state: 'none', finality: 'not_final', finalityBasis: 'no_finality_record', certificate: null }] };
+    const older = await read(body); // the field missing: a Payment that does not advertise it
+    const olderDisplay = await client.failedAttemptFinality(PAYMENT);
+    expect([older!.refusals.length, older!.authorizations.length, older!.failedAttemptEvidence!.length]).toEqual([1, 1, 1]); // the baseline really parsed
+    for (const relianceContractVersion of [1, 2, 0, -1, 1.5, '1', null, true, [1], { version: 1 }]) {
+      const newer = await read({ ...body, relianceContractVersion });
+      expect(newer, JSON.stringify(relianceContractVersion)).toEqual(older);
+      expect(Object.keys(newer!).sort()).toEqual(Object.keys(older!).sort());
+      expect(await client.failedAttemptFinality(PAYMENT)).toEqual(olderDisplay);
+    }
+  });
+
   // Core V2 R3-F2 (Billing Owner display): a SEPARATE, display-only read; `refunds()` above (every decision's input) stays blind to finality
   it('R3-F2 display: failedAttemptFinality reads PAY-08 on its own; only a consistent statement is kept, anything else is unknown; refunds() is unchanged', async () => {
     const client = new HttpPaymentRefundClient({ baseUrl: url, serviceToken: 'billing-token', timeoutMs: 500 });
