@@ -70,6 +70,7 @@ const BILLING_MIGRATIONS = [
   '0056_g3_stalled_work_review.sql', // Core V2 G3: escalation-only stalled-work review items and their exit observations
   '0057_g2_reconciliation_case_followup.sql', // Core V2 G2: append-only follow-up evidence of existing reconciliation cases and V3 opening refs
   '0058_r3f2_b1c_freshness_refusal.sql', // Core V2 R3-F2 B-1c: append-only, observation-only freshness refusals by UTC hour
+  '0059_r3f2_b2_freshness_hardening.sql', // Core V2 R3-F2 B-2: payment lock and the 120 s re-check at the money-effect guards (no table)
 ];
 /** The Stage 2/3 schema plus Stage 12.2's `subscription` (SDD 28 and 34.1; migrations 0010/0011/0015 add a column, 0012 an index, 0014 drops one and 0016 replaces one, not a table) and Core V2 S1b's provenance tables (0017), S1e-2's payment_event_origin (0018) and S3a's invoice_entitlement (0020) S3b's subscription_settlement (0021) and S3c's personal subscription ledger (0022) and S3d's billing_platform (0023) and S3f's fee tables (0025) and checkout_idempotency (0026) and S5a's assistance tables (0029) and S5b's settlement channel, cash-return obligation and late-settlement record (0030) and S5c's disputes, dispute responses and corrections (0031) and S6a's refund cases and their idempotency (0033) and S6b's authorization relays (0034) and S6c's case completions (0035) and S6d's commercial effects (0036). The exact-set assertions are the tripwire against a table for a DEFERRED concept. */
 const STAGE_2_TABLES = [

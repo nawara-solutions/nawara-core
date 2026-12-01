@@ -1677,6 +1677,11 @@ production), the UTC hours in which Billing recorded at least one `loss_effect_a
 append-only), and the effect's state now. It is incomplete evidence, never a refusal count or a cause; no financial decision reads it and it offers no
 action. 0055 and every effect rule are unchanged; no Payment call, event, audit action or new scope. Design: `core-v2-d-r1-refund-finality.md` §4f.
 
+**R3-F2 B-2 freshness hardening (dated note, 2026-12-01; the Owner's B-2 GO and D2; no contract change).** Billing migration `0059`: the PAY-08 read
+start comes from Billing's database clock, one payment lock serializes the two money-effect transactions of a payment, and the 120 s rule is checked
+again at the effect guard after its locks (refusal `loss_effect_attestation_stale`). No route, event, audit action, field or eligibility rule changes.
+Design: `core-v2-d-r1-refund-finality.md` §4g.
+
 **D-R1E Payment recovery authority (dated note, 2026-11-28; the Owner's urgent post-merge direction; DEVELOPMENT AND SIMULATION ONLY; AUTHORITY
 ONLY; pending the Owner's merge review).** Payment migration `0040`. No route, event, audit action, error code or financial rule changes.
 - Recovery of stored dispatch answers runs only as the separate `payment_refund_recovery` database role in a separate process (`npm run
