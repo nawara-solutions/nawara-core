@@ -473,8 +473,8 @@ The Owner's GO of 2026-12-01 (design Revision 13). Option A stays in force; Opti
   expired when the read began; `not_final` only with a stated non-certified basis; anything else is `unknown`. Missing evidence is never certified.
 - **Versions:** `loss_effect_attestation."evidenceVersion"` (default 1). Version 1 is every attestation an OLDER Billing writes (and every one before
   0060): `legacy_unrecorded`, with no rows, and nothing is ever fabricated for it. The new writers write version 2 and, in the same transaction, one
-  row per relay the database derived as cleared (`clearRelays`). A version 2 attestation with no cleared relay is `recorded` with no rows: the read
-  showed no failed relay on the movement. `billing_loss_effect_reliance_status` states `recorded`, `legacy_unrecorded` or `incomplete` (only possible if
+  row per relay the database derived as cleared (`clearRelays`). A version 2 attestation with no cleared relay is `recorded` with no rows: Billing's
+  own mirror held no failed relay on the movement that needed evidence (it says nothing about what Payment stated for a relay Billing holds otherwise). `billing_loss_effect_reliance_status` states `recorded`, `legacy_unrecorded` or `incomplete` (only possible if
   the commit check were bypassed).
 - **Atomicity:** the rows are written in the effect's transaction; a row that cannot be saved throws, and a version 2 attestation cannot commit without
   its complete rows (a deferred check at COMMIT), so the effect rolls back with them and is retried on a later pass as any other failure (it is not a

@@ -5427,6 +5427,37 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
           expect(await count(`SELECT count(*) AS n FROM (SELECT "attestationId", "relayId" FROM loss_effect_reliance GROUP BY 1, 2 HAVING count(*) > 1) d`)).toBe(0);
         });
 
+        it('the LOSING write-off pass, deterministically: both passes wait at the payment lock; the loser commits its own complete, unused attestation (no write-off, as before) and never one without evidence', async () => {
+          const d = await directPurchase();
+          const r = await failedRelay(d.paymentId);
+          answer(d.paymentId, [r.attemptId], { [r.attemptId]: certified });
+          const disputeId = await loseAny(d.paymentId, d.amount);
+          type Recognize = { recognizeChargebackLosses: (tally: { opened: number; losses: number }) => Promise<void> };
+          const recognize = () => (reconciliation() as unknown as Recognize).recognizeChargebackLosses({ opened: 0, losses: 0 }); // LABELLED TEST AID: past the per-instance flag
+          const holder = await admin.connect();
+          let passes: Promise<PromiseSettledResult<void>[]> | undefined;
+          try {
+            await holder.query('BEGIN');
+            await holder.query('SELECT billing_loss_effect_payment_lock($1)', [d.paymentId]);
+            const holderPid = (await holder.query('SELECT pg_backend_pid() AS pid')).rows[0].pid as number;
+            passes = Promise.allSettled([recognize(), recognize()]);
+            let waiting = 0;
+            for (let i = 0; i < 20_000 && waiting < 2; i++) waiting = await count('SELECT count(*) AS n FROM pg_stat_activity WHERE $1::int = ANY (pg_blocking_pids(pid))', [holderPid]);
+            expect(waiting, 'both passes read the loss and wait at the payment lock').toBe(2);
+            await holder.query('ROLLBACK');
+            expect((await passes).filter((x) => x.status === 'rejected').map((x) => String((x as PromiseRejectedResult).reason))).toEqual([]);
+          } finally {
+            holder.release(true);
+            await passes;
+          }
+          expect(await lossOfDispute(disputeId)).toEqual({ amount: d.amount, kind: 'direct_chargeback_write_off' });
+          expect(await count(`SELECT count(*) AS n FROM outbox WHERE name = 'audit.financial_loss.recorded' AND payload->'resource'->>'id' = (SELECT id::text FROM financial_loss WHERE "disputeId" = $1)`, [disputeId])).toBe(1);
+          const atts = await attestationsOf(disputeId);
+          expect(atts).toHaveLength(2); // the winner's (used) and the loser's (unused: its write-off was ON CONFLICT DO NOTHING), as before M4a
+          expect(atts.every((t) => t.version === 2 && t.status === 'recorded')).toBe(true);
+          expect(await relianceOf(disputeId)).toHaveLength(2);
+        });
+
         it('isolation: no decision path reads the evidence (source and database catalog); only the writers carry it', async () => {
           const src = fileURLToPath(new URL('../src', import.meta.url));
           const using = (needle: RegExp) => (readdirSync(src, { recursive: true }) as string[])

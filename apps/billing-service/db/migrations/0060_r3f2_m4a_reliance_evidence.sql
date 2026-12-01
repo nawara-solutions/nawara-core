@@ -6,8 +6,9 @@
 --     writes version 2 and, in the SAME transaction, one reliance row per relay the attestation cleared: what the same PAY-08 answer stated about that
 --     failed attempt (finality, basis, certificate identity, version, expiry and status) and how it was stated. A version 2 attestation cannot commit
 --     without one row per cleared relay (a deferred check at COMMIT), so its financial effect is rolled back with it if the evidence cannot be saved.
---   * No relay cleared: a version 2 attestation with no rows is COMPLETE (`recorded`): the read showed no failed relay on the movement. A version 1
---     attestation never says whether there was one (`legacy_unrecorded`).
+--   * No relay cleared: a version 2 attestation with no rows is COMPLETE (`recorded`): Billing's own mirror held no failed relay on the movement that
+--     needed evidence (Payment may have stated otherwise about a relay Billing holds in another state; nothing is inferred about that). A version 1
+--     attestation never says either way (`legacy_unrecorded`).
 --   * `finality` is DERIVED here, never supplied: `certified_final` only when Payment stated it with the `certified` basis, the `none` evidence state and
 --     a stated in-force certificate whose expiry, if any, was after the read began; `not_final` only when stated with a non-certified basis; anything
 --     else (absent, malformed, missing, contradictory) is `unknown`. Missing evidence is never `certified_final`.
