@@ -22,6 +22,8 @@ import type { DisputeExposure, LateSettlementExposure } from './refunds/dispute-
 import { RefundModule } from './refunds/refund.module.js';
 import { RecoveryModule } from './recovery/recovery.module.js';
 import { ReconciliationModule } from './reconciliation/reconciliation.module.js';
+import type { PaymentRelianceClient } from './reliance-shadow/payment-reliance-client.js';
+import { RelianceShadowModule } from './reliance-shadow/reliance-shadow.module.js';
 import { StalledWorkModule } from './stalled-work/stalled-work.module.js';
 import type { PaymentReconciliationClient } from './reconciliation/payment-reconciliation-client.js';
 import { LateSettlementModule } from './late-settlements/late-settlement.module.js';
@@ -66,6 +68,9 @@ export interface AppModuleOverrides {
   refundRelayReconciler?: boolean;
   /** Core V2 S6h-B: Payment's reconciliation read (default: the HTTP client on the configured URL). */
   paymentReconciliationClient?: PaymentReconciliationClient;
+  /** Core V2 R3-F2 M4b P1: the shadow's Payment client, and whether its timer runs (tests only; both need `BILLING_RELIANCE_SHADOW`). */
+  paymentRelianceClient?: PaymentRelianceClient;
+  relianceShadowWorker?: boolean;
 }
 
 /**
@@ -127,6 +132,8 @@ export class AppModule {
         ReconciliationModule.register(config, overrides.ownerAuthority, { worker: overrides.refundRelayReconciler, paymentReconciliationClient: overrides.paymentReconciliationClient }),
         // Core V2 G3 (DO-31, DO-33, DO-41, DO-42): escalation-only stalled-work review; development and simulation only
         StalledWorkModule.register(config, overrides.ownerAuthority, { worker: overrides.refundRelayReconciler }),
+        // Core V2 R3-F2 M4b P1: the reliance shadow; off by default, never in production, no financial authority
+        RelianceShadowModule.register(config, { worker: overrides.relianceShadowWorker, client: overrides.paymentRelianceClient }),
       ],
     };
   }

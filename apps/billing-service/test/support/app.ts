@@ -1,3 +1,4 @@
+import type { PaymentRelianceClient } from '../../src/reliance-shadow/payment-reliance-client.js';
 import { Test } from '@nestjs/testing';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import {
@@ -98,6 +99,8 @@ export async function createTestApp(opts: {
   lateSettlementExposure?: LateSettlementExposure;
   /** Core V2 S6b: the refund port to Payment (default: the HTTP client on the configured URL) and no relay-reconciler passes unless asked. */
   paymentRefundClient?: PaymentRefundClient;
+  /** Core V2 R3-F2 M4b P1: the reliance shadow's Payment client (only with `BILLING_RELIANCE_SHADOW`). */
+  paymentRelianceClient?: PaymentRelianceClient;
   paymentDisputeClient?: PaymentDisputeClient;
   fraudHoldReceipts?: FraudHoldReceipts;
   fraudEvidenceFiles?: FraudEvidenceFiles;
@@ -142,6 +145,7 @@ export async function createTestApp(opts: {
         fraudEvidenceFiles: opts.fraudEvidenceFiles,
         refundRelayReconciler: opts.refundRelayReconciler ?? false,
         paymentReconciliationClient: opts.paymentReconciliationClient ?? unreachablePaymentReconciliation,
+        paymentRelianceClient: opts.paymentRelianceClient, // Core V2 R3-F2 M4b P1: used only with BILLING_RELIANCE_SHADOW
       }),
       ProbeModule,
     ],

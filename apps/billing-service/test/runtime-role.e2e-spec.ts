@@ -143,6 +143,9 @@ describeWithEnv('runtime database role: the service runs as a non-owner, DML-onl
         recovery_restriction_suspension_event: ['INSERT', 'SELECT'], // Core V2 S0-C14 (0050): append-only suspension evidence
         loss_effect_freshness_refusal: ['INSERT', 'SELECT'], // Core V2 R3-F2 B-1c (0058): append-only observations
         loss_effect_reliance: ['INSERT', 'SELECT'], // Core V2 R3-F2 M4a (0060): append-only reliance evidence
+        // Core V2 R3-F2 M4b P1 (0061): shadow records; reliance_work's table-level UPDATE is replaced by its progress columns (below)
+        reliance_shadow_start: ['INSERT', 'SELECT'], reliance_intent: ['INSERT', 'SELECT'], reliance_answer: ['INSERT', 'SELECT'],
+        reliance_outcome_ack: ['INSERT', 'SELECT'], reliance_observation: ['INSERT', 'SELECT'], reliance_work: ['INSERT', 'SELECT'],
       };
       for (const [table, privileges] of Object.entries(expected)) {
         const grants = await owner.query(`SELECT privilege_type FROM information_schema.role_table_grants WHERE grantee = $1 AND table_name = $2 ORDER BY 1`, [appRole, table]);
@@ -150,6 +153,8 @@ describeWithEnv('runtime database role: the service runs as a non-owner, DML-onl
         await expect(app.query(`DELETE FROM ${table}`), table).rejects.toThrow(/permission denied/);
         await expect(app.query(`TRUNCATE ${table}`), table).rejects.toThrow(/permission denied/);
       }
+      const columns = await owner.query(`SELECT column_name FROM information_schema.column_privileges WHERE grantee = $1 AND table_name = 'reliance_work' AND privilege_type = 'UPDATE' ORDER BY 1`, [appRole]);
+      expect(columns.rows.map((r) => r.column_name).sort()).toEqual(['closedReason', 'firstRequestStartedAt', 'nextAt', 'tries']);
     } finally {
       await owner.end();
       await app.end();
@@ -343,6 +348,9 @@ describeWithEnv('runtime database role: the service runs as a non-owner, DML-onl
         'ALTER TABLE loss_effect_reliance DISABLE TRIGGER loss_effect_reliance_10_append_only',
         'ALTER TABLE loss_effect_attestation DISABLE TRIGGER loss_effect_attestation_20_reliance',
         'TRUNCATE loss_effect_reliance',
+        'ALTER TABLE reliance_intent DISABLE TRIGGER reliance_intent_05_guard', // Core V2 R3-F2 M4b P1 (0061)
+        'ALTER TABLE reliance_work DISABLE TRIGGER reliance_work_05_guard',
+        'TRUNCATE reliance_intent CASCADE',
         'CREATE OR REPLACE FUNCTION billing_loss_effect_freshness_refusal_guard() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$',
         'ALTER TABLE currency DROP CONSTRAINT currency_pkey CASCADE',
         'SET session_replication_role = replica',

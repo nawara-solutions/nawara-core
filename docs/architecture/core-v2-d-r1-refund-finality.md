@@ -510,6 +510,37 @@ The Owner's GO of 2026-12-01 (register PAY-08 J). No migration, endpoint, caller
   anything about another instance.
 - **Why:** a 404 cannot distinguish a missing route from a proxy error or an unknown resource, so it never proves that support is missing.
 
+### 4k. R3-F2 M4b P1: the Billing reliance shadow (implemented, development and simulation only; NO FINANCIAL AUTHORITY)
+
+The Owner's GO of 2026-12-01 (design Revision 16, Option POST). Migration `0061`. Off by default, refused in production. P2 and P3 stay NO-GO; Option A
+is unchanged and Option B stays disabled.
+
+- **After the effect, never with it:** neither effect writer, nor any existing table, trigger, guard, lock or worker, changes. A separate worker reads
+  committed effects and writes only its own six tables. The database refuses an intent in the transaction that writes the effect. Payment's answer
+  describes a LATER moment; what the effect relied on is M4a's evidence. P1 does not rehearse P3's "acknowledged before the effect".
+- **The writer's evidence:** a committed attestation does not prove that its transaction wrote the effect (a losing write-off pass commits its own,
+  possibly later and with other relays). The database selects it. A write-off's attestation must have its insert-only row's `xmin` and its time. An
+  obligation's must be the dispute's only one, with its time (recoveries replace its `xmin`). Anything else is `unattributed`; an older writer's is
+  `legacy_unrecorded`. Neither is sent or guessed. A dump and restore changes `xmin`, so a write-off not yet derived then is `unattributed`.
+- **Start (P1-2):** the database time of the first enabled pass, recorded once. An effect whose transaction began before it is never recorded, even if
+  it committed later. Turning the flag off and on again does not move it: effects from the gap are recorded.
+- **Sending:** a claim moves the intent's next attempt 15 minutes on, which paces it and keeps other workers off it. Every write of a handling is fenced
+  on its claim (the same `tries`, still open, under the row lock), so a worker whose claim was superseded, or whose intent was closed, writes nothing; one
+  whose claim merely ran out (nobody claimed it since) may still store what it received. No request starts in a claim's last 2 minutes, which is longer
+  than one call (`PAYMENT_TIMEOUT_MS`, 60 s at most). A process paused between that check and the start of a request could still send one duplicate: the
+  same intent id, which Payment answers idempotently; once another claim has taken over, the fence discards its answer. "May have been sent" is stored before the first PAY-17; from then on the same id is repeated until
+  it is answered, conflicts or reaches 120 days after the effect. Nothing is resolved by time, and stopped intents keep every record.
+- **Isolation:** a pool of one connection of its own with short limits (2 s lock wait, 5 s statement), its own timer, no `FinancialWorkerGate`, no
+  readiness check, no foreign key or row lock on an existing table, and no transaction, connection or lock held during a Payment call.
+- **Shared capacity (stated, not removed):** it shares Billing's process, the database server (one more connection per instance) and Payment's capacity.
+  Each instance runs one pass a minute after the last one ended: at most 20 new intents, then 20 intents one after another. Every pass also scans all
+  applied effects for missing intents, which grows with history; that is accepted for simulation and must be reviewed before any other use. PAY-17
+  briefly locks its payment and attempts at Payment (section 4i), so a Payment refund step for that payment can wait for it.
+- **Reporting:** logs with ids and bounded classes, and one durable observation per intent, step, class and hour. They are incomplete evidence, never a
+  count, a cause or a decision.
+- **Rollout:** the migration, then Billing with the flag off, then Payment's grants (`payment.reliance.record` and `payment.reliance.outcome` only), then the flag. An older Billing needs no change and ignores the
+  tables. Turning the flag off, or rolling back, keeps them; later work resumes from the rows.
+
 ## 5. Provider certification requirements (Q3)
 
 A `provider`-scope certificate is added only by a reviewed PR that the Owner merges, with:

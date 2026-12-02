@@ -75,6 +75,7 @@ describe('loadBillingConfig', () => {
       'assistanceSweep', 'authServiceUrl', 'authTimeoutMs', 'bodyLimitKb', 'corsOrigins', 'databaseUrl', 'db', 'dispatch', 'docs', 'httpDrainTimeoutMs', 'isProduction', 'logLevel',
       'metrics', // V2 A12.2: the kit's metrics listener settings (off by default), used by configureApp
       'nodeEnv', 'organizationReference', 'paymentEventRetry', 'paymentServiceToken', 'paymentServiceUrl', 'paymentTimeoutMs', 'port', 'rabbitmqConfirmTimeoutMs', 'rabbitmqHeartbeatS', 'rabbitmqUrl', 'rateLimits', 'reconcile',
+      'relianceShadow', // Core V2 R3-F2 M4b P1
       'serviceName', 'servicePolicy', 'serviceTokens', 'stalledWorkSweep' /* Core V2 G3 */, 'supportedCurrencies', 'trustProxy', 'trustProxyHops',
     ]);
   });
@@ -223,6 +224,18 @@ describe('loadBillingConfig', () => {
   it('reads a secret from a mounted file (NAME_FILE) rather than the process environment', () => {
     const cfg = loadBillingConfig({ ...BASE, SWAGGER_PASSWORD_FILE: new URL('../../package.json', import.meta.url).pathname });
     expect(cfg.docs.password).toContain('billing-service'); // the file's content, trimmed
+  });
+
+  describe('Core V2 R3-F2 M4b P1: the reliance shadow is off by default and refused in production', () => {
+    it('off unless explicitly true; a malformed value is refused; production refuses true and starts without it', () => {
+      expect(loadBillingConfig(BASE).relianceShadow).toBe(false);
+      expect(loadBillingConfig({ ...BASE, BILLING_RELIANCE_SHADOW: 'false' }).relianceShadow).toBe(false);
+      expect(loadBillingConfig({ ...BASE, BILLING_RELIANCE_SHADOW: 'true' }).relianceShadow).toBe(true);
+      expect(() => loadBillingConfig({ ...BASE, BILLING_RELIANCE_SHADOW: 'maybe' })).toThrow();
+      const prod = { ...BASE, NODE_ENV: 'production', RABBITMQ_URL: 'amqp://broker:5672', DATABASE_URL: 'postgres://billing_app:pw@db:5432/billing', PAYMENT_SERVICE_TOKEN: generateServiceToken().token };
+      expect(loadBillingConfig(prod)).toMatchObject({ isProduction: true, relianceShadow: false }); // the control: only the flag is refused
+      expect(() => loadBillingConfig({ ...prod, BILLING_RELIANCE_SHADOW: 'true' })).toThrow(/BILLING_RELIANCE_SHADOW must not be enabled/);
+    });
   });
 
   describe('Core V2 S6e-H fraud holds (BIL-27): credentials set together, never in production', () => {

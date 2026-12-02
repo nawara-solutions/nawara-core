@@ -76,6 +76,11 @@ export interface BillingConfig extends BaseConfig {
   reconcile: { intervalMs: number; staleRequestedMs: number };
   /** Core V2 S5b (E-6): how often the cash-return sweep looks for requests past their deadline (never mounted in production). */
   assistanceSweep: { intervalMs: number };
+  /**
+   * Core V2 R3-F2 M4b P1 (`BILLING_RELIANCE_SHADOW`, default false; refused in production): the reliance shadow. It grants nothing and decides nothing;
+   * Payment's own policy must grant the reliance operations separately, in development and simulation only.
+   */
+  relianceShadow: boolean;
   /** Core V2 G3: how often the stalled-work review sweep runs (never mounted in production). Its thresholds are code constants, never configuration. */
   stalledWorkSweep: { intervalMs: number };
   /**
@@ -154,6 +159,7 @@ export function loadBillingConfig(env: NodeJS.ProcessEnv = process.env): Billing
     assistanceSweep: {
       intervalMs: reader.int('BILLING_ASSISTANCE_SWEEP_INTERVAL_MS', { default: 60_000, min: 1000, max: 3_600_000 }),
     },
+    relianceShadow: reader.bool('BILLING_RELIANCE_SHADOW', false),
     stalledWorkSweep: {
       intervalMs: reader.int('BILLING_STALLED_WORK_SWEEP_INTERVAL_MS', { default: 300_000, min: 1000, max: 3_600_000 }),
     },
@@ -180,6 +186,9 @@ export function loadBillingConfig(env: NodeJS.ProcessEnv = process.env): Billing
       if (isPublishedDevelopmentSecret(v)) throw new ConfigError(`${k} must not be a development value published in this repository`);
     }
     (config as BillingConfig).fraudHolds = { authServiceToken, fileServiceUrl: reader.url('FILE_SERVICE_URL', ['http:', 'https:']), fileServiceToken };
+  }
+  if (config.relianceShadow && base.isProduction) {
+    throw new ConfigError('BILLING_RELIANCE_SHADOW must not be enabled when NODE_ENV=production (Core V2 R3-F2 M4b P1: the shadow is simulation only)');
   }
   if (config.dispatch.staleSendingMs < 2 * config.paymentTimeoutMs) {
     throw new ConfigError('BILLING_DISPATCH_STALE_SENDING_MS must be at least twice PAYMENT_TIMEOUT_MS');
