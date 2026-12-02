@@ -76,7 +76,7 @@ CREATE TABLE reliance_watch_observation (
   hour               timestamptz NOT NULL,        -- derived
   "firstObservedAt"  timestamptz NOT NULL,        -- derived
   CONSTRAINT reliance_watch_observation_once PRIMARY KEY ("intentId", class, hour),
-  CONSTRAINT reliance_watch_observation_class CHECK (class IN ('not_advertised', 'denied', 'not_found', 'temporary', 'unrecognized', 'mismatch', 'conflict'))
+  CONSTRAINT reliance_watch_observation_class CHECK (class IN ('not_advertised', 'unknown_version', 'denied', 'not_found', 'temporary', 'unrecognized', 'mismatch', 'conflict'))
 );
 
 CREATE TABLE reliance_event_unmatched (

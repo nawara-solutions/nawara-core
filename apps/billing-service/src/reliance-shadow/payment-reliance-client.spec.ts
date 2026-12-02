@@ -191,6 +191,18 @@ describe('HttpPaymentRelianceClient (Core V2 R3-F2 M4b P1)', () => {
     }
   });
 
+  it('PAY-08 invalidation capability: only exactly the number 1 in the SEPARATE field is support; the reliance contract version says nothing about it', async () => {
+    const pay08 = { paymentId: PAYMENT, attempts: [], relianceContractVersion: 1 };
+    for (const [body, expected] of [[{ ...pay08, relianceInvalidationVersion: 1 }, 'supported'], [pay08, 'not_advertised'], [{ ...pay08, relianceInvalidationVersion: 2 }, 'unknown_version'],
+      [{ ...pay08, relianceInvalidationVersion: '1' }, 'unknown_version'], [{ ...pay08, relianceInvalidationVersion: null }, 'unknown_version'],
+      [{ ...pay08, paymentId: OTHER, relianceInvalidationVersion: 1 }, 'unrecognized']] as const) {
+      answer(200, body);
+      expect(await client().invalidationCapability(PAYMENT), JSON.stringify(body)).toBe(expected);
+    }
+    answer(404, { code: 'not_found' });
+    expect(await client().invalidationCapability(PAYMENT)).toBe('not_found'); // never absence
+  });
+
   it('PAY-19: anything missing, malformed, foreign, duplicated or contradictory is unrecognized, never an empty list', async () => {
     const bad: Row[] = [
       { ...STATE, invalidations: [INV] }, // one field without the other

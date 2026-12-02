@@ -118,16 +118,16 @@ export class RelianceShadowService {
   private async watchPass(): Promise<void> {
     for (let i = 0; i < PASS_LIMIT && !this.stopping; i += 1) {
       const claimedFrom = performance.now();
-      const w = await this.tx(async (q) => (await q.query<{ intentId: string; relianceId: string; claim: number }>(
+      const w = await this.tx(async (q) => (await q.query<{ intentId: string; relianceId: string; paymentId: string; claim: number }>(
         `UPDATE reliance_watch w SET "nextAt" = clock_timestamp() + make_interval(mins => $1), tries = w.tries + 1
           WHERE w."intentId" = (SELECT d."intentId" FROM reliance_watch d WHERE d."closedReason" IS NULL AND d."nextAt" <= clock_timestamp()
                                  ORDER BY d."nextAt", d."intentId" LIMIT 1 FOR UPDATE SKIP LOCKED)
-        RETURNING w."intentId", w.tries AS claim, (SELECT a."relianceId" FROM reliance_answer a WHERE a."intentId" = w."intentId") AS "relianceId"`,
+        RETURNING w."intentId", w.tries AS claim, (SELECT a."relianceId" FROM reliance_answer a WHERE a."intentId" = w."intentId") AS "relianceId",
+                  (SELECT i."paymentId" FROM reliance_intent i WHERE i.id = w."intentId") AS "paymentId"`,
         [RETRY_MINUTES])).rows[0]);
       if (!w) return;
       try {
-        if (performance.now() >= claimedFrom + CLAIM_MS) throw new ClaimLost();
-        await this.reread(w);
+        await this.reread(w, () => performance.now() < claimedFrom + CLAIM_MS);
       } catch (e) {
         if (e instanceof ClaimLost) {
           this.log.warn(`reliance_watch_claim_lost intent=${w.intentId} — another claim owns it now; nothing more is written by this one`);
@@ -143,19 +143,24 @@ export class RelianceShadowService {
     if (!held) throw new ClaimLost();
   }
 
-  private async reread(w: { intentId: string; relianceId: string; claim: number }): Promise<void> {
-    const r = await this.payment.read(w.relianceId, w.intentId);
+  private async reread(w: { intentId: string; relianceId: string; paymentId: string; claim: number }, held: () => boolean): Promise<void> {
     const later = (hours: number) => `UPDATE reliance_watch SET "nextAt" = clock_timestamp() + make_interval(hours => ${hours}) WHERE "intentId" = $1`;
-    if (r.kind !== 'read') {
-      this.log[r.kind === 'denied' || r.kind === 'unrecognized' ? 'error' : 'warn'](
-        `reliance_watch_unanswered intent=${w.intentId} class=${r.kind} — re-read later; never read as "no invalidation"; no financial effect is affected`);
+    const observeOnly = async (cls: string, slow: boolean) => {
+      this.log[cls === 'denied' || cls === 'unrecognized' || cls === 'unknown_version' ? 'error' : 'warn'](
+        `reliance_watch_unanswered intent=${w.intentId} class=${cls} — re-read later; never read as "no invalidation"; no financial effect is affected`);
       await this.tx(async (q) => {
         await RelianceShadowService.watchFence(q, w);
-        await q.query(`INSERT INTO reliance_watch_observation ("intentId", class) VALUES ($1, $2) ON CONFLICT ON CONSTRAINT reliance_watch_observation_once DO NOTHING`, [w.intentId, r.kind]);
-        if (r.kind === 'not_advertised') await q.query(later(AWAITING_REREAD_HOURS), [w.intentId]);
+        await q.query(`INSERT INTO reliance_watch_observation ("intentId", class) VALUES ($1, $2) ON CONFLICT ON CONSTRAINT reliance_watch_observation_once DO NOTHING`, [w.intentId, cls]);
+        if (slow) await q.query(later(AWAITING_REREAD_HOURS), [w.intentId]);
       });
-      return;
-    }
+    };
+    // Revision 17 §5 (P2-C): the SEPARATE invalidation capability, exactly 1, before every PAY-19 read; anything else is an observation, never support
+    if (!held()) throw new ClaimLost();
+    const capability = await this.payment.invalidationCapability(w.paymentId);
+    if (capability !== 'supported') return observeOnly(capability, capability === 'not_advertised' || capability === 'unknown_version');
+    if (!held()) throw new ClaimLost();
+    const r = await this.payment.read(w.relianceId, w.intentId);
+    if (r.kind !== 'read') return observeOnly(r.kind, r.kind === 'not_advertised');
     const ctx: TransitionContext = { actor: { type: 'system', id: null }, cause: { type: 'reconciliation', id: w.intentId }, correlationId: `reliance:${w.intentId}` };
     await this.tx(async (q) => {
       await RelianceShadowService.watchFence(q, w);

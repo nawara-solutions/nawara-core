@@ -5527,6 +5527,11 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
             void intentId;
             return { kind: 'read', invalidations: [], monitoring: { state: 'active', closedReason: null, closedAt: null } };
           }
+          /** P2b: PAY-08's separate invalidation capability, scripted per payment (default: supported). */
+          readonly invalidationSupport = new Map<string, RelianceCapability>();
+          async invalidationCapability(paymentId: string): Promise<RelianceCapability> {
+            return this.invalidationSupport.get(paymentId) ?? 'supported';
+          }
           of(paymentId: string) { return this.calls.filter((c) => c.paymentId === paymentId).map((c) => c.call); }
         }
         const fake = new FakeReliances();
@@ -5562,6 +5567,7 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
           fake.scripts.clear();
           fake.reads.clear();
           fake.readCalls = [];
+          fake.invalidationSupport.clear();
         });
         afterAll(async () => {
           for (const d of dbs) await d.onApplicationShutdown();
@@ -6463,6 +6469,24 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
             await dueWatch(x.intentId).catch(() => undefined);
             await shadow.drainOnce();
             expect(fake.readCalls.length).toBe(reads); // a closed watch is never read again
+          });
+
+          it('mixed Payment versions: without exactly relianceInvalidationVersion 1, PAY-19 is not read and the watch stays open (an observation, never "nothing")', async () => {
+            const x = await answered();
+            await quietWatches();
+            fake.reads.set(x.relianceId, () => ({ kind: 'read', invalidations: [stated('scope_changed')], monitoring: { state: 'closed', closedReason: 'horizon', closedAt: '2027-04-01T00:00:00.000Z' } }));
+            for (const cap of ['unknown_version', 'not_advertised', 'temporary', 'not_found'] as const) {
+              fake.invalidationSupport.set(x.paymentId, cap);
+              await dueWatch(x.intentId);
+              await shadow.drainOnce();
+              expect(fake.readCalls, cap).toEqual([]); // PAY-19's fields alone are never trusted as support
+            }
+            expect([(await watchOf(x.intentId)).closedReason, await watchObserved(x.intentId)]).toEqual([null, ['not_advertised', 'not_found', 'temporary', 'unknown_version']]);
+            expect(await count('SELECT count(*) AS n FROM reliance_invalidation WHERE "intentId" = $1', [x.intentId])).toBe(0);
+            fake.invalidationSupport.delete(x.paymentId); // an instance with exactly 1: read, stored, and only now closed
+            await dueWatch(x.intentId);
+            await shadow.drainOnce();
+            expect([(await watchOf(x.intentId)).closedReason, (await reviewsOf(x.intentId)).map((r) => r.reason)]).toEqual(['payment_closed', ['scope_changed']]);
           });
 
           it('a contradicting re-read is a conflict observation and never closes the watch', async () => {

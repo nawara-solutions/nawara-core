@@ -5,6 +5,8 @@ export const PAYMENT_RELIANCE_CLIENT = Symbol('BILLING_PAYMENT_RELIANCE_CLIENT')
 
 /** The only advertised version that is support (PAY-08 J): exactly this number. */
 export const RELIANCE_CONTRACT_VERSION = 1;
+/** Core V2 R3-F2 M4b P2b (PAY-08, P2-C): the only invalidation contract version that is support: exactly this number, a SEPARATE field. */
+export const RELIANCE_INVALIDATION_VERSION = 1;
 export const NOT_CLEAN_REASONS = ['dispute_not_lost', 'capture_mismatch', 'attempts_mismatch', 'attempt_live', 'refund_evidence', 'failure_evidence_unresolved'] as const;
 
 /**
@@ -54,6 +56,8 @@ export interface PaymentRelianceClient {
   record(paymentId: string, request: RelianceRequest): Promise<RelianceRecordResult>;
   used(relianceId: string, intentId: string): Promise<RelianceOutcomeResult>;
   read(relianceId: string, intentId: string): Promise<RelianceReadResult>;
+  /** P2b: PAY-08's separate `relianceInvalidationVersion`, exactly 1, for the backstop only; never a 404 read as absence. */
+  invalidationCapability(paymentId: string): Promise<RelianceCapability>;
 }
 
 const DETAIL = /^[a-z][a-z0-9_]{0,63}$/;
@@ -145,6 +149,14 @@ export class HttpPaymentRelianceClient implements PaymentRelianceClient {
     if (!a.body || a.body.paymentId !== paymentId || !Array.isArray(a.body.attempts)) return 'unrecognized';
     if (!Object.hasOwn(a.body, 'relianceContractVersion')) return 'not_advertised';
     return a.body.relianceContractVersion === RELIANCE_CONTRACT_VERSION ? 'supported' : 'unknown_version';
+  }
+
+  async invalidationCapability(paymentId: string): Promise<RelianceCapability> {
+    const a = await this.call('GET', `/payment/payments/${encodeURIComponent(paymentId)}/refunds`);
+    if (a.status !== 200) return failure(a);
+    if (!a.body || a.body.paymentId !== paymentId || !Array.isArray(a.body.attempts)) return 'unrecognized';
+    if (!Object.hasOwn(a.body, 'relianceInvalidationVersion')) return 'not_advertised';
+    return a.body.relianceInvalidationVersion === RELIANCE_INVALIDATION_VERSION ? 'supported' : 'unknown_version';
   }
 
   async record(paymentId: string, request: RelianceRequest): Promise<RelianceRecordResult> {
