@@ -61,7 +61,7 @@ enumerations). Every resource and subject id is a lowercase UUID. No change carr
 | `organization.updated` | administrative | user (member, owner, operator); service | the organization itself | organization | — | succeeded | — | A tenant organization record is changed. |
 | `hierarchy.admin_operation_denied` | security | user (member, owner, operator) | the target when it is an organization, else none | company \| platform \| organization | — | denied | `operation`: platform.create \| platform.update \| organization.create \| organization.update<br>`reason`: no_authority \| step_up_required | A human was refused a hierarchy administration operation (no authority, or no fresh step-up). |
 
-## billing-service (58)
+## billing-service (59)
 
 | Action | Category | Actors | Organization | Resource | Subject | Outcomes | Changes | Purpose |
 |---|---|---|---|---|---|---|---|---|
@@ -118,6 +118,7 @@ enumerations). Every resource and subject id is a lowercase UUID. No change carr
 | `fee_proposal.rejected` | commercial | user (owner) | required | fee_proposal | — | succeeded | `platform_id`: uuid | The Owner of the proposal's Platform rejected a pending fee proposal. |
 | `stalled_work.escalated` | commercial | system (`stalled_work_sweep`) | as recorded (UUID or null) | stalled_work_review | — | succeeded | `kind`: assistance_dispute_open \| settlement_channel_uncertain \| payment_request_sending \| payment_event_conflict<br>`subject_id`: uuid<br>`reason`: elapsed \| send_attempts \| conflict_observed<br>`payment_request_id`?: uuid<br>`threshold_seconds`: integer 0–31536000 | Billing work stayed in a state with no exit past its threshold (a J-1 dispute, an uncertain settlement channel, a sending payment request, a conflicting payment event): a review item, with no commercial effect. |
 | `stalled_work.state_exited` | commercial | system (`stalled_work_sweep`) | as recorded (UUID or null) | stalled_work_review | — | succeeded | `kind`: assistance_dispute_open \| settlement_channel_uncertain \| payment_request_sending<br>`subject_id`: uuid<br>`exited_state`: resolved \| open \| settled \| closed \| requested \| rejected | The subject of an escalated review item left the state it was escalated for: an observation only; the review item stays and nothing else changes. |
+| `reliance_review.opened` | commercial | system (`payment_event_consumer`, `payment_reconciler`) | none (platform) | reliance_review | — | succeeded | `intent_id`: uuid<br>`reason`: certificate_revoked \| registry_ineligible \| certificate_inconsistent \| scope_changed \| refund_evidence \| refund_payout_verified<br>`kind`: review \| money_movement<br>`dispute_id`: uuid<br>`effect`: direct_chargeback_write_off \| recovery_obligation | Payment stated that a reliance of an applied chargeback effect no longer holds: a review item (or, for Payment's verified late payout, a review linked to the existing exposure handling), with no commercial effect. |
 | `stalled_work.auth_fault_escalated` | security | system (`payment_dispatcher`) | none (platform) | stalled_work_review | — | succeeded | `payment_request_id`: uuid<br>`send_attempts`: integer 0–2147483647 | Payment refused Billing's own service credential for a sending payment request (a configuration fault): a Billing-internal review item; the dispatcher keeps retrying. |
 | `stalled_work.auth_fault_exited` | security | system (`stalled_work_sweep`) | none (platform) | stalled_work_review | — | succeeded | `payment_request_id`: uuid<br>`exited_state`: requested \| rejected | The payment request of a Billing-internal credential-fault review item left `sending`: an observation only; the review item stays. |
 | `assistance_late_settlement.attested` | commercial | user (member) | required | assistance_late_settlement | — | succeeded | `assistance_request_id`: uuid<br>`statement`: cash_not_returned \| cash_returned | The beneficiary's own statement about the cash of a late assisted settlement's request: a statement, never a financial fact. |
@@ -184,4 +185,4 @@ enumerations). Every resource and subject id is a lowercase UUID. No change carr
 No action: no privileged Notification capability exists (Stage 18.1 A64). Delivery history stays in
 notification-service.
 
-**Total: 131 actions.**
+**Total: 132 actions.**

@@ -1,10 +1,11 @@
 import { Inject, Injectable, Logger, type BeforeApplicationShutdown, type OnApplicationBootstrap } from '@nestjs/common';
 import { PollLoop, describeFailure, type DbService, type Queryable } from '@nawara/service-kit';
+import type { TransitionContext } from '../domain/actors.js';
 import { PAYMENT_RELIANCE_CLIENT, type PaymentRelianceClient, type RelianceRecorded, type RelianceRequest } from './payment-reliance-client.js';
+import { RelianceInvalidationService } from './reliance-invalidation.service.js';
+import { RELIANCE_SHADOW_APPLICATION, RELIANCE_SHADOW_DB } from './reliance-shadow.tokens.js';
 
-/** The shadow's OWN one-connection pool: never the application's, never in readiness. */
-export const RELIANCE_SHADOW_DB = Symbol('BILLING_RELIANCE_SHADOW_DB');
-export const RELIANCE_SHADOW_APPLICATION = 'billing-service-reliance-shadow';
+export { RELIANCE_SHADOW_APPLICATION, RELIANCE_SHADOW_DB };
 
 /** P1-3 (the Owner's decision of 2026-12-01): SIMULATION DEFAULTS, not production policy. */
 export const RETRY_MINUTES = 15;
@@ -18,6 +19,11 @@ export const PASS_LIMIT = 20;
  */
 export const CLAIM_MARGIN_MS = 120_000;
 export const CLAIM_MS = RETRY_MINUTES * 60_000 - CLAIM_MARGIN_MS;
+/**
+ * Core V2 R3-F2 M4b P2b: the PAY-19 backstop re-reads an answered intent every RETRY_MINUTES while Payment monitors it; while Payment states no outcome yet
+ * (`awaiting_outcome`) or does not evaluate (`not_advertised`), every AWAITING_REREAD_HOURS (a simulation default). Never closed by Billing's clock.
+ */
+export const AWAITING_REREAD_HOURS = 24;
 
 /** This worker's claim ended (it was paused, or slower than its claim): it stops and writes nothing more. */
 class ClaimLost extends Error {}
@@ -65,6 +71,7 @@ export class RelianceShadowService {
   constructor(
     @Inject(RELIANCE_SHADOW_DB) private readonly db: DbService,
     @Inject(PAYMENT_RELIANCE_CLIENT) private readonly payment: PaymentRelianceClient,
+    @Inject(RelianceInvalidationService) private readonly invalidations: RelianceInvalidationService,
   ) {}
 
   stop(): void {
@@ -77,23 +84,93 @@ export class RelianceShadowService {
     this.running = true;
     try {
       await this.deriveIntents();
-      for (let i = 0; i < PASS_LIMIT && !this.stopping; i += 1) {
-        const claimedFrom = performance.now(); // taken BEFORE the database's clock is read, so the deadline can only come early
-        const c = await this.claim();
-        if (!c) return;
-        try {
-          await this.handle(c, claimedFrom + c.remainingMs, claimedFrom + CLAIM_MS);
-        } catch (e) {
-          if (e instanceof ClaimLost) {
-            this.log.warn(`reliance_shadow_claim_lost intent=${c.intentId} — another claim owns it now; nothing more is written by this one; no financial effect is affected`);
-            continue;
-          }
-          this.log.error(`reliance_shadow_failed intent=${c.intentId} ${describeFailure(e)} — retried in ${RETRY_MINUTES} minutes; no financial effect is affected`);
-        }
-      }
+      await this.intentPass();
+      await this.watchPass();
     } finally {
       this.running = false;
     }
+  }
+
+  /** P1: intents, one after another (at most PASS_LIMIT). */
+  private async intentPass(): Promise<void> {
+    for (let i = 0; i < PASS_LIMIT && !this.stopping; i += 1) {
+      const claimedFrom = performance.now(); // taken BEFORE the database's clock is read, so the deadline can only come early
+      const c = await this.claim();
+      if (!c) return;
+      try {
+        await this.handle(c, claimedFrom + c.remainingMs, claimedFrom + CLAIM_MS);
+      } catch (e) {
+        if (e instanceof ClaimLost) {
+          this.log.warn(`reliance_shadow_claim_lost intent=${c.intentId} — another claim owns it now; nothing more is written by this one; no financial effect is affected`);
+          continue;
+        }
+        this.log.error(`reliance_shadow_failed intent=${c.intentId} ${describeFailure(e)} — retried in ${RETRY_MINUTES} minutes; no financial effect is affected`);
+      }
+    }
+  }
+
+  /**
+   * P2b, the LOSSLESS BACKSTOP (Revision 17 §5): every answered intent's PAY-19, at most PASS_LIMIT per pass, oldest due first. A claim moves `nextAt` and
+   * counts a try (its own transaction); the read happens outside every transaction, before the claim deadline; every write is fenced on the claim. Each
+   * stated invalidation is stored exactly as the event path stores it (one row per reason, whichever path came first). The watch closes ONLY when PAY-19
+   * says `closed`, in the same transaction that stores every invalidation of that answer. A failure is an observation, never "no invalidation".
+   */
+  private async watchPass(): Promise<void> {
+    for (let i = 0; i < PASS_LIMIT && !this.stopping; i += 1) {
+      const claimedFrom = performance.now();
+      const w = await this.tx(async (q) => (await q.query<{ intentId: string; relianceId: string; claim: number }>(
+        `UPDATE reliance_watch w SET "nextAt" = clock_timestamp() + make_interval(mins => $1), tries = w.tries + 1
+          WHERE w."intentId" = (SELECT d."intentId" FROM reliance_watch d WHERE d."closedReason" IS NULL AND d."nextAt" <= clock_timestamp()
+                                 ORDER BY d."nextAt", d."intentId" LIMIT 1 FOR UPDATE SKIP LOCKED)
+        RETURNING w."intentId", w.tries AS claim, (SELECT a."relianceId" FROM reliance_answer a WHERE a."intentId" = w."intentId") AS "relianceId"`,
+        [RETRY_MINUTES])).rows[0]);
+      if (!w) return;
+      try {
+        if (performance.now() >= claimedFrom + CLAIM_MS) throw new ClaimLost();
+        await this.reread(w);
+      } catch (e) {
+        if (e instanceof ClaimLost) {
+          this.log.warn(`reliance_watch_claim_lost intent=${w.intentId} — another claim owns it now; nothing more is written by this one`);
+          continue;
+        }
+        this.log.error(`reliance_watch_failed intent=${w.intentId} ${describeFailure(e)} — re-read in ${RETRY_MINUTES} minutes; no financial effect is affected`);
+      }
+    }
+  }
+
+  private static async watchFence(q: Queryable, w: { intentId: string; claim: number }): Promise<void> {
+    const held = (await q.query(`SELECT 1 FROM reliance_watch WHERE "intentId" = $1 AND tries = $2 AND "closedReason" IS NULL FOR UPDATE`, [w.intentId, w.claim])).rows.length;
+    if (!held) throw new ClaimLost();
+  }
+
+  private async reread(w: { intentId: string; relianceId: string; claim: number }): Promise<void> {
+    const r = await this.payment.read(w.relianceId, w.intentId);
+    const later = (hours: number) => `UPDATE reliance_watch SET "nextAt" = clock_timestamp() + make_interval(hours => ${hours}) WHERE "intentId" = $1`;
+    if (r.kind !== 'read') {
+      this.log[r.kind === 'denied' || r.kind === 'unrecognized' ? 'error' : 'warn'](
+        `reliance_watch_unanswered intent=${w.intentId} class=${r.kind} — re-read later; never read as "no invalidation"; no financial effect is affected`);
+      await this.tx(async (q) => {
+        await RelianceShadowService.watchFence(q, w);
+        await q.query(`INSERT INTO reliance_watch_observation ("intentId", class) VALUES ($1, $2) ON CONFLICT ON CONSTRAINT reliance_watch_observation_once DO NOTHING`, [w.intentId, r.kind]);
+        if (r.kind === 'not_advertised') await q.query(later(AWAITING_REREAD_HOURS), [w.intentId]);
+      });
+      return;
+    }
+    const ctx: TransitionContext = { actor: { type: 'system', id: null }, cause: { type: 'reconciliation', id: w.intentId }, correlationId: `reliance:${w.intentId}` };
+    await this.tx(async (q) => {
+      await RelianceShadowService.watchFence(q, w);
+      let conflict = false;
+      for (const i of r.invalidations) {
+        if ((await this.invalidations.store(q, w.intentId, w.relianceId, i, { kind: 'reread' }, ctx)) === 'conflict') conflict = true;
+      }
+      if (conflict) {
+        await q.query(`INSERT INTO reliance_watch_observation ("intentId", class) VALUES ($1, 'conflict') ON CONFLICT ON CONSTRAINT reliance_watch_observation_once DO NOTHING`, [w.intentId]);
+      }
+      await q.query(`UPDATE reliance_watch SET "paymentState" = $2 WHERE "intentId" = $1`, [w.intentId, r.monitoring.state]);
+      // closed only on Payment's own `closed`, after every invalidation of this same answer is stored (above, same transaction), and never on a conflict
+      if (r.monitoring.state === 'closed' && !conflict) await q.query(`UPDATE reliance_watch SET "closedReason" = 'payment_closed' WHERE "intentId" = $1`, [w.intentId]);
+      else if (r.monitoring.state === 'awaiting_outcome') await q.query(later(AWAITING_REREAD_HOURS), [w.intentId]); // unresolved: kept, never closed by time
+    });
   }
 
   private tx<T>(fn: (q: Queryable) => Promise<T>): Promise<T> {

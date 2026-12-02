@@ -42,10 +42,11 @@ describe('PaymentEventConsumer failure classification and replay logging', () =>
       origin: { from: 'verified_delivery', source: e.headers.source, eventId: e.id, name: e.name, routingKey: e.name, producerUserId: 'payment-service', occurredAt: f(e.headers.occurredAt), version: f(e.headers.version), correlationId: f(e.headers.correlationId) },
     };
   };
-  const build = (apply: (...a: unknown[]) => Promise<unknown>, origins: { recordVerified: (t: TrustedPaymentEnvelope) => Promise<string>; find: (id: string) => Promise<TrustedPaymentEnvelope | undefined> } = { recordVerified: async () => 'recorded', find: async () => undefined }) => {
+  const build = (apply: (...a: unknown[]) => Promise<unknown>, origins: { recordVerified: (t: TrustedPaymentEnvelope) => Promise<string>; find: (id: string) => Promise<TrustedPaymentEnvelope | undefined> } = { recordVerified: async () => 'recorded', find: async () => undefined },
+    reliance?: { consume: (payload: unknown, eventId: string) => Promise<string> }) => {
     let handler!: (e: EventEnvelope, trust?: HandlerTrust) => Promise<void>;
     const bus = { subscribe: vi.fn(async (sub: { handler: typeof handler }) => { handler = sub.handler; return { close: async () => undefined }; }) };
-    const consumer = new PaymentEventConsumer({ applyPaymentEvent: apply } as never, bus as never, {} as never, origins as never);
+    const consumer = new PaymentEventConsumer({ applyPaymentEvent: apply } as never, bus as never, {} as never, origins as never, undefined, undefined, undefined, reliance as never);
     return {
       start: () => consumer.onApplicationBootstrap().then(() => (e: EventEnvelope, trust: HandlerTrust | null = verifiedOriginal(e)) => handler(e, trust ?? undefined)),
       bus,
@@ -58,6 +59,27 @@ describe('PaymentEventConsumer failure classification and replay logging', () =>
     capture('error');
   });
   afterEach(() => vi.restoreAllMocks());
+
+  it('Core V2 R3-F2 M4b P2b: EVT-11 goes only to the invalidation service, never to a payment decision; without the shadow it is acknowledged and ignored', async () => {
+    const reliance = (name: string) => envelope({ name, payload: { invalidationId: 'a' } });
+    const apply = vi.fn();
+    const off = await build(apply).start();
+    await expect(off(reliance('payment.reliance.invalidated'))).resolves.toBeUndefined();
+    expect(logs.join('\n')).toContain('reliance_invalidation_ignored reason=reliance_shadow_not_enabled');
+    for (const outcome of ['stored', 'duplicate', 'deferred']) {
+      const consume = vi.fn(async () => outcome);
+      const on = await build(apply, undefined, { consume }).start();
+      await expect(on(reliance('payment.reliance.invalidated'))).resolves.toBeUndefined();
+      expect(consume).toHaveBeenCalledWith({ invalidationId: 'a' }, 'e1111111-1111-4111-8111-111111111111'); // the TRUSTED event id
+    }
+    for (const outcome of ['malformed', 'unknown_intent', 'binding_mismatch', 'conflict']) {
+      const on = await build(apply, undefined, { consume: async () => outcome }).start();
+      const err = await on(reliance('payment.reliance.invalidated')).catch((e: unknown) => e);
+      expect(err, outcome).toBeInstanceOf(PermanentEventFailure); // dead-lettered for review, never retried
+      expect(logs.join('\n')).toContain(`reason=reliance_invalidation_${outcome}`);
+    }
+    expect(apply).not.toHaveBeenCalled();
+  });
 
   it('a malformed payload is a PermanentEventFailure (never retried)', async () => {
     const handler = await build(vi.fn()).start();
@@ -229,7 +251,8 @@ describe('PaymentEventConsumer provenance wiring (Core V2 S1b, observe-only)', (
     await new PaymentEventConsumer({} as never, bus as never, { tx: vi.fn() } as never, {} as never).onApplicationBootstrap();
     expect(sub.queue).toBe('billing.payment-events');
     // payment.created still not bound; Core V2 S6c binds Payment's refund completion (and no other refund.* name)
-    expect(sub.bindings).toEqual(['payment.succeeded', 'payment.failed', 'payment.cancelled', 'payment.expired', 'refund.case_completed', 'payment.dispute.lost', 'payment.late_success.recorded']); // + Core V2 S6e-D; + S6h-B (EVT-10)
+    expect(sub.bindings).toEqual(['payment.succeeded', 'payment.failed', 'payment.cancelled', 'payment.expired', 'refund.case_completed', 'payment.dispute.lost', 'payment.late_success.recorded',
+      'payment.reliance.invalidated']); // + Core V2 S6e-D; + S6h-B (EVT-10); + R3-F2 M4b P2b (EVT-11)
     expect(sub.provenance?.store).toBeDefined();
     for (const name of sub.bindings) expect(sub.provenance?.ownerOf(name)).toBe('payment-service');
     for (const name of ['payment.created', 'refund.succeeded', 'invoice.created', 'audit.payment_succeeded']) expect(sub.provenance?.ownerOf(name)).toBeUndefined();

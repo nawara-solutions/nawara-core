@@ -925,6 +925,21 @@ const SPEC = {
     },
     purpose: 'The subject of an escalated review item left the state it was escalated for: an observation only; the review item stays and nothing else changes.',
   },
+  // Core V2 R3-F2 M4b P2b (the Owner's GO of 2026-12-02: D4, P2-V; register BIL-36, EVT-11): a NON-FINANCIAL reliance review, once per (intent, reason), in
+  // the transaction that stores Payment's invalidation. Version 1, no trusted scope (as stalled_work). Identifiers and codes only. `money_movement` is Payment's
+  // own verified late payout, linked to the EXISTING exposure handling; `review` never states that money moved. An expiry alone is a note: no audit record.
+  'reliance_review.opened': {
+    producer: 'billing-service', category: 'commercial', since: 1, actors: { system: ['payment_event_consumer', 'payment_reconciler'] }, organization: 'none',
+    resource: ['reliance_review'], subject: NO_SUBJECT, outcomes: OK,
+    changes: {
+      intent_id: { type: 'uuid', shape: 'value', required: true },
+      reason: { type: 'code', shape: 'value', required: true, values: ['certificate_revoked', 'registry_ineligible', 'certificate_inconsistent', 'scope_changed', 'refund_evidence', 'refund_payout_verified'] },
+      kind: { type: 'code', shape: 'value', required: true, values: ['review', 'money_movement'] },
+      dispute_id: { type: 'uuid', shape: 'value', required: true },
+      effect: { type: 'code', shape: 'value', required: true, values: ['direct_chargeback_write_off', 'recovery_obligation'] },
+    },
+    purpose: "Payment stated that a reliance of an applied chargeback effect no longer holds: a review item (or, for Payment's verified late payout, a review linked to the existing exposure handling), with no commercial effect.",
+  },
   // Core V2 G3 (DO-41; the Owner's G3 rule 3): Payment refused Billing's OWN service token while a request is sending. Billing-internal, never an
   // Organization's or a Company Owner's item; security. Once per request (escalation) and once when the request leaves `sending` (exit).
   'stalled_work.auth_fault_escalated': {

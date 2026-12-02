@@ -170,4 +170,51 @@ describe('HttpPaymentRelianceClient (Core V2 R3-F2 M4b P1)', () => {
     answer(409, { code: 'reliance_outcome_conflict' });
     expect(await client().used(RELIANCE, INTENT)).toEqual({ kind: 'conflict' });
   });
+
+  // ─── Core V2 R3-F2 M4b P2b: PAY-19 for the backstop ───
+  const STATE = { contractVersion: 1, relianceId: RELIANCE, intentId: INTENT, state: 'used', outcomeAcceptedAt: '2026-12-02T10:00:00.000Z', evaluatedAt: '2026-12-02T09:59:00.000Z',
+    validUntil: '2026-12-02T10:01:00.000Z', expired: true };
+  const INV = { invalidationId: A1, reason: 'refund_payout_verified', detail: 'refund_fact', statedAt: null, observedAt: '2026-12-02T11:00:00.000Z' };
+  const ACTIVE = { state: 'active', closedReason: null, closedAt: null };
+
+  it('PAY-19: a valid answer states its invalidations and monitoring; without both fields the instance does not evaluate (not_advertised, never "none")', async () => {
+    answer(200, { ...STATE, invalidations: [INV], monitoring: ACTIVE });
+    expect(await client().read(RELIANCE, INTENT)).toEqual({ kind: 'read', invalidations: [INV], monitoring: ACTIVE });
+    expect(seen[0]).toMatchObject({ method: 'GET', url: `/payment/reliances/${RELIANCE}`, auth: 'Bearer billing-token' });
+    answer(200, STATE); // a Payment without P2a, or with the evaluator off
+    expect(await client().read(RELIANCE, INTENT)).toEqual({ kind: 'not_advertised' });
+    answer(200, { ...STATE, invalidations: [], monitoring: { state: 'closed', closedReason: 'horizon', closedAt: '2027-04-01T00:00:00.000Z' } });
+    expect(await client().read(RELIANCE, INTENT)).toMatchObject({ kind: 'read', invalidations: [], monitoring: { state: 'closed' } });
+    for (const [status, body, kind] of [[404, { code: 'not_found' }, 'not_found'], [401, {}, 'denied'], [503, {}, 'temporary'], [404, '<html></html>', 'unrecognized']] as const) {
+      answer(status, body);
+      expect((await client().read(RELIANCE, INTENT)).kind).toBe(kind);
+    }
+  });
+
+  it('PAY-19: anything missing, malformed, foreign, duplicated or contradictory is unrecognized, never an empty list', async () => {
+    const bad: Row[] = [
+      { ...STATE, invalidations: [INV] }, // one field without the other
+      { ...STATE, monitoring: ACTIVE },
+      { ...STATE, relianceId: OTHER, invalidations: [], monitoring: ACTIVE },
+      { ...STATE, intentId: OTHER, invalidations: [], monitoring: ACTIVE },
+      { ...STATE, contractVersion: 2, invalidations: [], monitoring: ACTIVE },
+      { ...STATE, invalidations: {}, monitoring: ACTIVE },
+      { ...STATE, invalidations: [{ ...INV, reason: 'made_up' }], monitoring: ACTIVE },
+      { ...STATE, invalidations: [{ ...INV, detail: 'Not A Code' }], monitoring: ACTIVE },
+      { ...STATE, invalidations: [{ ...INV, observedAt: '2026-02-30T10:00:00.000Z' }], monitoring: ACTIVE },
+      { ...STATE, invalidations: [{ ...INV, statedAt: 'yesterday' }], monitoring: ACTIVE },
+      { ...STATE, invalidations: [{ ...INV, invalidationId: 'x' }], monitoring: ACTIVE },
+      { ...STATE, invalidations: [INV, { ...INV, invalidationId: A2 }], monitoring: ACTIVE }, // a reason twice
+      { ...STATE, invalidations: [INV, { ...INV, reason: 'scope_changed' }], monitoring: ACTIVE }, // an id twice
+      { ...STATE, invalidations: [], monitoring: { state: 'closed', closedReason: null, closedAt: null } },
+      { ...STATE, invalidations: [], monitoring: { state: 'active', closedReason: 'horizon', closedAt: '2027-04-01T00:00:00.000Z' } },
+      { ...STATE, invalidations: [], monitoring: { state: 'closed', closedReason: 'horizon', closedAt: null } },
+      { ...STATE, invalidations: [], monitoring: { state: 'finished', closedReason: null, closedAt: null } },
+      { ...STATE, invalidations: [null], monitoring: ACTIVE },
+    ];
+    for (const body of bad) {
+      answer(200, body);
+      expect((await client().read(RELIANCE, INTENT)).kind, JSON.stringify(body)).toBe('unrecognized');
+    }
+  });
 });

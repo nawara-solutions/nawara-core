@@ -34,13 +34,17 @@ import { RefundRelayReconciler } from '../src/refunds/refund-relay-reconciler.js
 import { FinancialSafetyCheck } from '../src/refunds/financial-safety.js';
 import { RecoveryModule } from '../src/recovery/recovery.module.js';
 import { RecoveryService } from '../src/recovery/recovery.service.js';
-import { DbService } from '@nawara/service-kit';
+import { DbService, OutboxService } from '@nawara/service-kit';
+import { BillingAudit } from '../src/audit/billing-audit.js';
+import { RelianceInvalidationService } from '../src/reliance-shadow/reliance-invalidation.service.js';
+import { RelianceReviewController } from '../src/reliance-shadow/reliance-review.controller.js';
+import { AWAITING_REREAD_HOURS } from '../src/reliance-shadow/reliance-shadow.service.js';
 import type { PaymentItem, PaymentItemKind, PaymentReconciliationClient } from '../src/reconciliation/payment-reconciliation-client.js';
 import { ReconciliationModule } from '../src/reconciliation/reconciliation.module.js';
 import { ReconciliationService } from '../src/reconciliation/reconciliation.service.js';
 import { ReconciliationCases } from '../src/reconciliation/reconciliation-cases.js';
 import { trustedLossCompany } from '../src/reconciliation/loss-scope.js';
-import type { PaymentRelianceClient, RelianceCapability, RelianceOutcomeResult, RelianceRecordResult, RelianceRequest } from '../src/reliance-shadow/payment-reliance-client.js';
+import type { PaymentRelianceClient, RelianceCapability, RelianceOutcomeResult, RelianceReadResult, RelianceRecordResult, RelianceRequest, StatedInvalidation } from '../src/reliance-shadow/payment-reliance-client.js';
 import { RelianceShadowModule, relianceShadowDb } from '../src/reliance-shadow/reliance-shadow.module.js';
 import { CLAIM_MARGIN_MS, CLAIM_MS, RELIANCE_SHADOW_APPLICATION, RETRY_MINUTES, RELIANCE_SHADOW_DB, RelianceShadowService } from '../src/reliance-shadow/reliance-shadow.service.js';
 import { RefundAuthorizationService } from '../src/refunds/refund-authorization.service.js';
@@ -5513,14 +5517,27 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
             const script = this.scripts.get(paymentId)?.used;
             return script ? script(ok) : ok;
           }
+          /** P2b: PAY-19 as P2a states it, scripted per reliance (default: nothing stated, monitoring active). */
+          readonly reads = new Map<string, () => Promise<RelianceReadResult> | RelianceReadResult>();
+          readCalls: string[] = [];
+          async read(relianceId: string, intentId: string): Promise<RelianceReadResult> {
+            this.readCalls.push(relianceId);
+            const script = this.reads.get(relianceId);
+            if (script) return script();
+            void intentId;
+            return { kind: 'read', invalidations: [], monitoring: { state: 'active', closedReason: null, closedAt: null } };
+          }
           of(paymentId: string) { return this.calls.filter((c) => c.paymentId === paymentId).map((c) => c.call); }
         }
         const fake = new FakeReliances();
         const role = `p1_shadow_${randomBytes(4).toString('hex')}`;
         const TABLES = ['reliance_shadow_start', 'reliance_intent', 'reliance_work', 'reliance_answer', 'reliance_outcome_ack', 'reliance_observation'];
+        /** Core V2 R3-F2 M4b P2b (0062): the shadow's own invalidation, review and backstop tables. */
+        const P2B_TABLES = ['reliance_invalidation', 'reliance_review', 'reliance_watch', 'reliance_watch_observation', 'reliance_event_unmatched'];
         const dbs: DbService[] = [];
         let shadow: RelianceShadowService;
         let shadow2: RelianceShadowService;
+        let invalidations: RelianceInvalidationService;
         beforeAll(async () => {
           // THE STRONGEST ISOLATION CHECK: a login that can only READ four existing tables (no write, and so no row lock: FOR UPDATE / SHARE need more)
           const pw = randomBytes(12).toString('hex');
@@ -5528,17 +5545,23 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
           await admin.query(`GRANT CONNECT ON DATABASE ${new URL(db.url).pathname.slice(1)} TO ${role}; GRANT USAGE ON SCHEMA public TO ${role};
             GRANT SELECT ON financial_loss, recovery_obligation, loss_effect_attestation, payment_dispute_loss TO ${role};
             GRANT SELECT, INSERT ON ${TABLES.join(', ')} TO ${role};
-            GRANT UPDATE ("nextAt", tries, "firstRequestStartedAt", "closedReason") ON reliance_work TO ${role}`);
+            GRANT UPDATE ("nextAt", tries, "firstRequestStartedAt", "closedReason") ON reliance_work TO ${role};
+            GRANT SELECT, INSERT ON ${P2B_TABLES.join(', ')} TO ${role};
+            GRANT UPDATE ("nextAt", tries, "paymentState", "closedReason") ON reliance_watch TO ${role};
+            GRANT SELECT (id), INSERT ON outbox TO ${role}`); // P2b: its reviews' audit intents (ON CONFLICT (id) needs SELECT on id); still no financial table but the four it reads
           const url = new URL(db.url);
           url.username = role;
           url.password = pw;
           dbs.push(relianceShadowDb(url.toString()), relianceShadowDb(url.toString()));
-          shadow = new RelianceShadowService(dbs[0]!, fake);
-          shadow2 = new RelianceShadowService(dbs[1]!, fake);
+          invalidations = new RelianceInvalidationService(dbs[0]!, new BillingAudit(new OutboxService()));
+          shadow = new RelianceShadowService(dbs[0]!, fake, invalidations);
+          shadow2 = new RelianceShadowService(dbs[1]!, fake, new RelianceInvalidationService(dbs[1]!, new BillingAudit(new OutboxService())));
         });
         beforeEach(() => {
           fake.calls = [];
           fake.scripts.clear();
+          fake.reads.clear();
+          fake.readCalls = [];
         });
         afterAll(async () => {
           for (const d of dbs) await d.onApplicationShutdown();
@@ -6229,7 +6252,10 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
               await expect(dbs[0]!.query(sql), sql).rejects.toMatchObject({ code: '42501' });
             }
           }
-          await expect(dbs[0]!.query('SELECT 1 FROM outbox LIMIT 1')).rejects.toMatchObject({ code: '42501' }); // it cannot even read an event
+          // + P2b: it writes its reviews' audit intents (INSERT, and SELECT on `id` only for ON CONFLICT (id)); it still cannot read, change or delete any event
+          for (const sql of ['SELECT payload FROM outbox LIMIT 1', 'SELECT name FROM outbox LIMIT 1', `UPDATE outbox SET attempts = attempts`, 'DELETE FROM outbox']) {
+            await expect(dbs[0]!.query(sql), sql).rejects.toMatchObject({ code: '42501' });
+          }
         });
 
         it('the database keeps every record: only the dispute and effect are supplied, answers belong to their own request, closed work and first requests never change, nothing is deleted', async () => {
@@ -6270,20 +6296,26 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
           const files = (readdirSync(src, { recursive: true }) as string[]).filter((f) => f.endsWith('.ts') && !f.endsWith('.spec.ts'));
           const text = (f: string) => readFileSync(join(src, f), 'utf8');
           const inside = (f: string) => f.startsWith('reliance-shadow/');
-          expect(files.filter((f) => !inside(f) && /reliance-shadow|RelianceShadow|PAYMENT_RELIANCE_CLIENT/.test(text(f)))).toEqual(['app.module.ts']);
+          // + P2b: the payment-event consumer finds the invalidation service (EVT-11), OPTIONALLY; it is the only other importer
+          expect(files.filter((f) => !inside(f) && /reliance-shadow|RelianceShadow|PAYMENT_RELIANCE_CLIENT/.test(text(f)))).toEqual(['app.module.ts', 'payment-integration/payment-event-consumer.ts']);
+          expect(text('payment-integration/payment-event-consumer.ts')).toMatch(/@Optional\(\) @Inject\(RelianceInvalidationService\)/);
           expect(files.filter((f) => !inside(f) && new RegExp(`\\b(${TABLES.join('|')})\\b|relianceContractVersion`).test(text(f)))).toEqual([]);
           const imports = files.filter(inside).flatMap((f) => [...text(f).matchAll(/from '(\.\.\/[^']+)'/g)].map((m) => m[1]!));
-          expect([...new Set(imports)].sort()).toEqual(['../config/billing-config.js', '../refunds/payment-refund-client.js']); // the latter for two constant lists only
+          // the latter for two constant lists only; + P2b: the audit writer, the actor type, the Owner guard and authority, errors and messages (BIL-36). No financial service.
+          expect([...new Set(imports)].sort()).toEqual(['../audit/billing-audit.js', '../config/billing-config.js', '../config/billing-config.token.js', '../domain/actors.js',
+            '../domain/errors.js', '../messages.js', '../platforms/owner-authority.client.js', '../refunds/payment-refund-client.js', '../refunds/refund-owner.guard.js']);
           expect(text('reliance-shadow/payment-reliance-client.ts')).toMatch(/import \{ PAYMENT_CERTIFICATE_STATUSES, PAYMENT_FINALITY_BASES \} from '\.\.\/refunds/);
           expect(files.filter((f) => inside(f) && /FinancialWorkerGate|ReadinessRegistry\b(?!:)/.test(text(f).replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '')))).toEqual([]);
           const q = async (sql: string) => (await admin.query(sql, [TABLES])).rows.map((r: Row) => r.n as string);
           expect(await q(`SELECT p.proname AS n FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace AND p.prosrc ~ ('\\m(' || array_to_string($1::text[], '|') || ')\\M') ORDER BY 1`))
-            .toEqual(['billing_reliance_answer_guard', 'billing_reliance_intent_guard', 'billing_reliance_intent_work', 'billing_reliance_work_guard']);
+            .toEqual(['billing_reliance_answer_guard', 'billing_reliance_intent_guard', 'billing_reliance_intent_work', 'billing_reliance_review_guard' /* + P2b: derives a review's scope from its intent */, 'billing_reliance_work_guard']);
           expect(await q(`SELECT DISTINCT conrelid::regclass::text || '>' || confrelid::regclass::text AS n FROM pg_constraint WHERE contype = 'f'
             AND (conrelid::regclass::text = ANY ($1) OR confrelid::regclass::text = ANY ($1)) ORDER BY 1`))
-            .toEqual(['reliance_answer>reliance_intent', 'reliance_observation>reliance_intent', 'reliance_outcome_ack>reliance_answer', 'reliance_work>reliance_intent']);
+            .toEqual(['reliance_answer>reliance_intent', 'reliance_event_unmatched>reliance_intent' /* + P2b */, 'reliance_invalidation>reliance_answer' /* + P2b */,
+              'reliance_observation>reliance_intent', 'reliance_outcome_ack>reliance_answer', 'reliance_watch>reliance_answer' /* + P2b */, 'reliance_work>reliance_intent']); // shadow tables only
           expect(await q(`SELECT DISTINCT t.tgrelid::regclass::text AS n FROM pg_trigger t JOIN pg_proc p ON p.oid = t.tgfoid
-            WHERE NOT t.tgisinternal AND (p.proname LIKE 'billing_reliance_%' OR t.tgname LIKE 'reliance_%') AND t.tgrelid::regclass::text <> ALL ($1)`)).toEqual([]);
+            WHERE NOT t.tgisinternal AND (p.proname LIKE 'billing_reliance_%' OR t.tgname LIKE 'reliance_%') AND t.tgrelid::regclass::text <> ALL ($1)
+              AND t.tgrelid::regclass::text <> ALL (ARRAY['reliance_invalidation', 'reliance_review', 'reliance_watch', 'reliance_watch_observation', 'reliance_event_unmatched'])`)).toEqual([]); // + P2b's own tables
         });
 
         it('off by default and refused in production; when enabled it runs beside the application, with its own pool, and cannot make it unready', async () => {
@@ -6292,7 +6324,8 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
           expect(config.relianceShadow).toBe(false);
           for (const c of [config, { ...config, isProduction: true, relianceShadow: true }, { ...config, isProduction: true }]) expect(RelianceShadowModule.register(c)).toEqual({ module: RelianceShadowModule });
           const enabled = RelianceShadowModule.register({ ...config, relianceShadow: true });
-          expect([enabled.providers!.length, enabled.exports, enabled.controllers, enabled.imports, enabled.global]).toEqual([4, undefined, undefined, undefined, undefined]);
+          // + P2b: the Owner's read (BIL-36), its guard and Owner authority, and the invalidation service, exported (global) for the EVT-11 consumer only
+          expect([enabled.providers!.length, enabled.exports, enabled.controllers, enabled.imports, enabled.global]).toEqual([7, [RelianceInvalidationService], [RelianceReviewController], undefined, true]);
           const on = await createTestApp({ databaseUrl: db.url, env: { BILLING_RELIANCE_SHADOW: 'true' }, paymentRelianceClient: fake });
           try {
             const own = on.app.get<DbService>(RELIANCE_SHADOW_DB, { strict: false });
@@ -6307,6 +6340,248 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
             vi.restoreAllMocks();
             await on.app.close();
           }
+        });
+        // ─── Core V2 R3-F2 M4b P2b (migration 0062; register BIL-36, EVT-11): NON-FINANCIAL invalidation reviews ───
+        describe('R3-F2 M4b P2b: invalidations, non-financial reviews and the PAY-19 backstop (no financial authority)', () => {
+          const REASONS = ['certificate_revoked', 'registry_ineligible', 'certificate_expired', 'certificate_inconsistent', 'scope_changed', 'refund_evidence', 'refund_payout_verified'] as const;
+          const KIND: Record<string, string> = { certificate_revoked: 'review', registry_ineligible: 'review', certificate_expired: 'note', certificate_inconsistent: 'review',
+            scope_changed: 'review', refund_evidence: 'review', refund_payout_verified: 'money_movement' };
+          /** An acknowledged direct write-off: its intent, its stored PAY-17 answer and its watch. */
+          const answered = async () => {
+            const x = await direct();
+            await shadow.drainOnce();
+            const i = await intentOf(x.disputeId);
+            const a = await answerOf(x.disputeId);
+            expect((await workOf(x.disputeId)).closedReason).toBe('acknowledged');
+            return { ...x, intentId: i.id as string, relianceId: a.relianceId as string };
+          };
+          const stated = (reason: string, over: Partial<StatedInvalidation> = {}): StatedInvalidation => ({ invalidationId: randomUUID(), reason: reason as StatedInvalidation['reason'],
+            detail: 'refund_fact', statedAt: null, observedAt: '2026-12-02T10:00:00.000Z', ...over });
+          const event = (x: { intentId: string; relianceId: string; paymentId: string; disputeId: string }, i: StatedInvalidation, over: Row = {}): Row => ({
+            invalidationId: i.invalidationId, relianceId: x.relianceId, intentId: x.intentId, producer: 'billing-service', paymentId: x.paymentId, disputeId: x.disputeId,
+            effect: 'direct_chargeback_write_off', reason: i.reason, detail: i.detail, statedAt: i.statedAt, observedAt: i.observedAt, liveMode: false, ...over });
+          const reviewsOf = async (intentId: string) => (await admin.query(`SELECT r.reason, r.kind, v.source FROM reliance_review r JOIN reliance_invalidation v USING ("intentId", reason)
+            WHERE r."intentId" = $1 ORDER BY r.reason`, [intentId])).rows as Row[];
+          const audits = async (intentId: string) => count(`SELECT count(*) AS n FROM outbox WHERE name = 'audit.reliance_review.opened' AND payload->'changes'->>'intent_id' = $1`, [intentId]);
+          const watchOf = (intentId: string) => one('SELECT * FROM reliance_watch WHERE "intentId" = $1', [intentId]);
+          const dueWatch = (intentId: string) => backdate(intentId, `UPDATE reliance_watch SET "nextAt" = now() - interval '1 second' WHERE "intentId" = $1`);
+          const watchObserved = async (intentId: string) => (await admin.query(`SELECT DISTINCT class FROM reliance_watch_observation WHERE "intentId" = $1 ORDER BY 1`, [intentId])).rows.map((r: Row) => r.class as string);
+          /** Every table but the shadow's own and the outbox, as one digest per table: no financial row may change. */
+          const financial = async () => {
+            const tables = (await admin.query(`SELECT c.relname AS n FROM pg_class c WHERE c.relnamespace = 'public'::regnamespace AND c.relkind = 'r'
+              AND c.relname NOT LIKE 'reliance\\_%' AND c.relname NOT IN ('outbox', 'outbox_published', 'payment_event_origin', 'inbox') ORDER BY 1`)).rows.map((r: Row) => r.n as string);
+            const d: Record<string, string> = {};
+            for (const n of tables) d[n] = (await one(`SELECT md5(coalesce(string_agg(x::text, '|' ORDER BY x::text), '')) AS d FROM "${n}" x`)).d as string;
+            return d;
+          };
+          const quietWatches = () => admin.query(`UPDATE reliance_watch SET "nextAt" = now() + interval '1 day' WHERE "closedReason" IS NULL AND "nextAt" <= now()`);
+
+          it('EVT-11: each reason is stored once with its D4 kind (review, money_movement, an expiry a note); audit only for reviews; a replay changes nothing; a different statement is a conflict', async () => {
+            const x = await answered();
+            const sent = REASONS.map((r) => stated(r));
+            for (const [n, i] of sent.entries()) expect(await invalidations.consume(event(x, i), `evt-${n}-${randomUUID()}`)).toBe('stored');
+            expect(await reviewsOf(x.intentId)).toEqual([...REASONS].sort().map((reason) => ({ reason, kind: KIND[reason], source: 'event' })));
+            expect(await audits(x.intentId)).toBe(6); // every reason but the expiry note
+            const audit = await one(`SELECT payload FROM outbox WHERE name = 'audit.reliance_review.opened' AND payload->'changes'->>'reason' = 'refund_payout_verified' AND payload->'changes'->>'intent_id' = $1`, [x.intentId]);
+            expect(audit.payload.changes).toEqual({ intent_id: x.intentId, reason: 'refund_payout_verified', kind: 'money_movement', dispute_id: x.disputeId, effect: 'direct_chargeback_write_off' });
+            for (const i of sent) expect(await invalidations.consume(event(x, i), `evt-replay-${randomUUID()}`)).toBe('duplicate');
+            expect(await invalidations.consume(event(x, { ...sent[0]!, detail: 'other' }), `evt-${randomUUID()}`)).toBe('conflict');
+            expect(await invalidations.consume(event(x, { ...sent[0]!, invalidationId: randomUUID() }), `evt-${randomUUID()}`)).toBe('conflict'); // one per reason
+            expect([await count('SELECT count(*) AS n FROM reliance_invalidation WHERE "intentId" = $1', [x.intentId]), await audits(x.intentId)]).toEqual([7, 6]);
+            expect((await one(`SELECT detail FROM reliance_invalidation WHERE "invalidationId" = $1`, [sent[0]!.invalidationId])).detail).toBe('refund_fact'); // never overwritten
+          });
+
+          it('EVT-11 refusals: malformed, live mode, another producer, an unknown intent, another payment or reliance are refused and store nothing', async () => {
+            const x = await answered();
+            const i = stated('scope_changed');
+            for (const over of [{ liveMode: true }, { producer: 'other-service' }, { reason: 'made_up' }, { detail: 'Not A Code' }, { observedAt: '2026-02-30T10:00:00.000Z' }, { effect: 'other' }]) {
+              expect(await invalidations.consume(event(x, i, over), `evt-${randomUUID()}`), JSON.stringify(over)).toBe('malformed');
+            }
+            expect(await invalidations.consume(event(x, i, { intentId: randomUUID() }), `evt-${randomUUID()}`)).toBe('unknown_intent');
+            expect(await invalidations.consume(event(x, i, { paymentId: randomUUID() }), `evt-${randomUUID()}`)).toBe('binding_mismatch');
+            expect(await invalidations.consume(event(x, i, { relianceId: randomUUID() }), `evt-${randomUUID()}`)).toBe('binding_mismatch');
+            expect(await count('SELECT count(*) AS n FROM reliance_invalidation WHERE "intentId" = $1', [x.intentId])).toBe(0);
+          });
+
+          it('an event before Billing stored the PAY-17 answer is recorded as unmatched (deferred); the backstop reads it from PAY-19 once the answer is stored', async () => {
+            await started();
+            const d = await directLoss();
+            await reconciliation().drainOnce();
+            fake.scripts.set(d.paymentId, { record: async () => ({ kind: 'temporary' }) }); // Payment recorded it; Billing lost the answer
+            await shadow.drainOnce();
+            const i = await intentOf(d.disputeId);
+            expect(await count('SELECT count(*) AS n FROM reliance_answer WHERE "intentId" = $1', [i.id])).toBe(0);
+            const relianceId = randomUUID();
+            const s = stated('refund_payout_verified');
+            const eventId = `evt-${randomUUID()}`;
+            expect(await invalidations.consume(event({ intentId: i.id as string, relianceId, paymentId: d.paymentId, disputeId: d.disputeId }, s), eventId)).toBe('deferred');
+            expect(await one('SELECT "intentId", "relianceId", reason FROM reliance_event_unmatched WHERE "eventId" = $1', [eventId])).toEqual({ intentId: i.id, relianceId, reason: s.reason });
+            fake.scripts.set(d.paymentId, { record: async (_r, commit) => { const r = commit(); return r.kind === 'recorded' ? { kind: 'recorded', answer: { ...r.answer, relianceId } } : r; } });
+            await due(d.disputeId);
+            await shadow.drainOnce(); // the answer is stored now, with its watch
+            fake.reads.set(relianceId, () => ({ kind: 'read', invalidations: [s], monitoring: { state: 'active', closedReason: null, closedAt: null } }));
+            await dueWatch(i.id as string);
+            await shadow.drainOnce();
+            expect(await reviewsOf(i.id as string)).toEqual([{ reason: 'refund_payout_verified', kind: 'money_movement', source: 'reread' }]);
+          });
+
+          it('the PAY-19 backstop recovers a lost event; the event and the re-read of the same statement are one row, one review, one audit', async () => {
+            const x = await answered();
+            const s = [stated('registry_ineligible'), stated('certificate_expired')];
+            fake.reads.set(x.relianceId, () => ({ kind: 'read', invalidations: s, monitoring: { state: 'active', closedReason: null, closedAt: null } }));
+            await quietWatches();
+            await dueWatch(x.intentId);
+            await shadow.drainOnce();
+            expect(await reviewsOf(x.intentId)).toEqual([{ reason: 'certificate_expired', kind: 'note', source: 'reread' }, { reason: 'registry_ineligible', kind: 'review', source: 'reread' }]);
+            for (const i of s) expect(await invalidations.consume(event(x, i), `evt-${randomUUID()}`)).toBe('duplicate'); // the late event: nothing new
+            await dueWatch(x.intentId);
+            await shadow.drainOnce();
+            expect([await count('SELECT count(*) AS n FROM reliance_review WHERE "intentId" = $1', [x.intentId]), await audits(x.intentId)]).toEqual([2, 1]);
+            expect((await watchOf(x.intentId))).toMatchObject({ paymentState: 'active', closedReason: null });
+          });
+
+          it('the watch closes ONLY when Payment says closed; awaiting_outcome stays unresolved (24 h cadence, never closed); failures are observations, never "nothing"', async () => {
+            const x = await answered();
+            await quietWatches();
+            const pace = async () => Math.round(((await watchOf(x.intentId)).nextAt.getTime() - Date.now()) / 3_600_000);
+            const step = async (r: RelianceReadResult) => { fake.reads.set(x.relianceId, () => r); await dueWatch(x.intentId); await shadow.drainOnce(); };
+            for (const kind of ['temporary', 'denied', 'not_found', 'unrecognized'] as const) {
+              await step({ kind });
+              expect([(await watchOf(x.intentId)).closedReason, await pace()]).toEqual([null, 0]); // RETRY_MINUTES
+            }
+            await step({ kind: 'not_advertised' }); // a Payment that does not evaluate: never read as "no invalidation"
+            expect([(await watchOf(x.intentId)).closedReason, await pace()]).toEqual([null, AWAITING_REREAD_HOURS]);
+            await step({ kind: 'read', invalidations: [], monitoring: { state: 'awaiting_outcome', closedReason: null, closedAt: null } });
+            expect([(await watchOf(x.intentId)).paymentState, (await watchOf(x.intentId)).closedReason, await pace()]).toEqual(['awaiting_outcome', null, AWAITING_REREAD_HOURS]);
+            expect(await watchObserved(x.intentId)).toEqual(['denied', 'not_advertised', 'not_found', 'temporary', 'unrecognized']);
+            const last = stated('scope_changed');
+            await step({ kind: 'read', invalidations: [last], monitoring: { state: 'closed', closedReason: 'horizon', closedAt: '2027-04-01T00:00:00.000Z' } });
+            const w = await watchOf(x.intentId);
+            expect([w.paymentState, w.closedReason, w.closedAt !== null]).toEqual(['closed', 'payment_closed', true]);
+            expect(await reviewsOf(x.intentId)).toEqual([{ reason: 'scope_changed', kind: 'review', source: 'reread' }]); // stored with the close, same transaction
+            const reads = fake.readCalls.length;
+            await dueWatch(x.intentId).catch(() => undefined);
+            await shadow.drainOnce();
+            expect(fake.readCalls.length).toBe(reads); // a closed watch is never read again
+          });
+
+          it('a contradicting re-read is a conflict observation and never closes the watch', async () => {
+            const x = await answered();
+            await quietWatches();
+            const s = stated('refund_evidence');
+            expect(await invalidations.consume(event(x, s), `evt-${randomUUID()}`)).toBe('stored');
+            fake.reads.set(x.relianceId, () => ({ kind: 'read', invalidations: [{ ...s, detail: 'different' }], monitoring: { state: 'closed', closedReason: 'horizon', closedAt: '2027-04-01T00:00:00.000Z' } }));
+            await dueWatch(x.intentId);
+            await shadow.drainOnce();
+            expect([(await watchOf(x.intentId)).closedReason, await watchObserved(x.intentId)]).toEqual([null, ['conflict']]);
+          });
+
+          it('a stale backstop claim, superseded by another instance while its read was in flight, writes nothing (fenced on its try)', async () => {
+            const x = await answered();
+            await quietWatches();
+            const lateStatement = stated('scope_changed');
+            let calls = 0;
+            fake.reads.set(x.relianceId, async () => {
+              calls += 1;
+              if (calls === 1) { // the first instance's read: meanwhile its claim is superseded and the other instance re-reads (nothing stated, still active)
+                await dueWatch(x.intentId);
+                await shadow2.drainOnce();
+                return { kind: 'read', invalidations: [lateStatement], monitoring: { state: 'closed', closedReason: 'horizon', closedAt: '2027-04-01T00:00:00.000Z' } };
+              }
+              return { kind: 'read', invalidations: [], monitoring: { state: 'active', closedReason: null, closedAt: null } };
+            });
+            await dueWatch(x.intentId);
+            await shadow.drainOnce();
+            expect(calls).toBe(2);
+            expect(await count('SELECT count(*) AS n FROM reliance_invalidation WHERE "intentId" = $1', [x.intentId])).toBe(0); // the stale answer is never stored
+            expect(await watchOf(x.intentId)).toMatchObject({ paymentState: 'active', closedReason: null, tries: 2 }); // nor does it close the watch
+          });
+
+          it('two instances racing the backstop and the event path state each reason once, review once and audit once', async () => {
+            const xs = [await answered(), await answered(), await answered()];
+            await quietWatches();
+            for (const x of xs) {
+              const s = [stated('scope_changed'), stated('refund_payout_verified')];
+              fake.reads.set(x.relianceId, () => ({ kind: 'read', invalidations: s, monitoring: { state: 'active', closedReason: null, closedAt: null } }));
+              await dueWatch(x.intentId);
+              await invalidations.consume(event(x, s[1]!), `evt-${randomUUID()}`);
+            }
+            await Promise.all([shadow.drainOnce(), shadow2.drainOnce()]);
+            for (const x of xs) {
+              expect((await reviewsOf(x.intentId)).map((r) => r.reason)).toEqual(['refund_payout_verified', 'scope_changed']);
+              expect(await audits(x.intentId)).toBe(2);
+            }
+          });
+
+          it('no financial table changes: consumption, re-reads and reviews write only the shadow\'s tables and the outbox; an existing exposure case is linked, never touched', async () => {
+            const x = await answered();
+            await quietWatches();
+            const before = await financial();
+            await invalidations.consume(event(x, stated('refund_payout_verified')), `evt-${randomUUID()}`);
+            fake.reads.set(x.relianceId, () => ({ kind: 'read', invalidations: [stated('refund_evidence')], monitoring: { state: 'awaiting_outcome', closedReason: null, closedAt: null } }));
+            await dueWatch(x.intentId);
+            await shadow.drainOnce();
+            expect(await financial()).toEqual(before);
+            expect(await count('SELECT count(*) AS n FROM reliance_review WHERE "intentId" = $1', [x.intentId])).toBe(2);
+          });
+
+          it('BIL-36: the Owner\'s Company only, bounded and keyset-paged; a money movement links the existing exposure case live; no write route; Platform checked live', async () => {
+            const x = await answered();
+            await invalidations.consume(event(x, stated('refund_payout_verified')), `evt-${randomUUID()}`);
+            await invalidations.consume(event(x, stated('certificate_expired')), `evt-${randomUUID()}`);
+            const on = await createTestApp({ databaseUrl: db.url, env: { BILLING_RELIANCE_SHADOW: 'true' }, paymentRelianceClient: fake, relianceShadowWorker: false,
+              ownerAuthority: new HttpOwnerAuthority({ baseUrl: auth.url }) });
+            try {
+              const get = (bearer: string, query = '') => send(request(on.app.getHttpServer()).get(`/billing/admin/reliance-reviews${query}`), bearer, null);
+              const mine = ((await get('owner-tok', '?limit=50').expect(200)).body.items as Row[]).filter((r) => r.intentId === x.intentId);
+              expect(mine.map((r) => [r.reason, r.kind, r.exposureCaseId, r.paymentMonitoring]).sort((a, b) => String(a[0]).localeCompare(String(b[0])))).toEqual([['certificate_expired', 'note', null, null], ['refund_payout_verified', 'money_movement', null, null]]);
+              expect(Object.keys(mine[0]!).sort()).toEqual(['detail', 'disputeId', 'effect', 'exposureCaseId', 'id', 'intentId', 'kind', 'observedAt', 'openedAt', 'paymentId',
+                'paymentMonitoring', 'platformId', 'reason', 'receivedAt', 'source', 'statedAt']); // no amount, no figure, no fact
+              const caseId = randomUUID(); // LABELLED FIXTURE (triggers off): the existing exposure handling opened its case; P2b never writes one
+              await backdate(caseId, `INSERT INTO reconciliation_case (id, "caseType", "evidenceKey", "companyId", "paymentId", detail) VALUES ($1, 'chargeback_refund_exposure', $2, $3, $4, 'refund_money_verified')`,
+                [x.disputeId, COMPANY, x.paymentId]);
+              const linked = ((await get('owner-tok', '?kind=money_movement&limit=50').expect(200)).body.items as Row[]).filter((r) => r.intentId === x.intentId);
+              expect(linked.map((r) => r.exposureCaseId)).toEqual([caseId]);
+              expect(((await get('foreign-owner-tok', '?limit=50').expect(200)).body.items as Row[]).filter((r) => r.intentId === x.intentId)).toEqual([]);
+              // LABELLED FIXTURE (triggers off): the note on a Platform this Owner cannot access (as an obligation's would be) is hidden; paging still moves past it
+              await backdate(x.intentId, `UPDATE reliance_review SET "platformId" = $2 WHERE "intentId" = $1 AND reason = 'certificate_expired'`, [randomUUID()]);
+              expect(((await get('owner-tok', '?limit=50').expect(200)).body.items as Row[]).filter((r) => r.intentId === x.intentId).map((r) => r.reason)).toEqual(['refund_payout_verified']);
+              for (const q of ['?limit=51', '?limit=0', '?kind=other', '?after=x']) await get('owner-tok', q).expect(400);
+              await get('operator-tok').expect(403);
+              const page = (await get('owner-tok', '?limit=1').expect(200)).body;
+              expect([page.items.length, typeof page.next]).toEqual([1, 'string']);
+              const next = (await get('owner-tok', `?limit=1&after=${page.next}`).expect(200)).body;
+              expect(next.items[0]?.id ?? null).not.toBe(page.items[0].id);
+              for (const method of ['post', 'put', 'patch', 'delete'] as const) expect((await send(request(on.app.getHttpServer())[method]('/billing/admin/reliance-reviews'), 'owner-tok', key())).status).toBe(404);
+            } finally {
+              await on.app.close();
+            }
+          });
+
+          it('the database derives the kind (D4), the scope and the times; every record is append-only; a watch closes only on Payment\'s closed', async () => {
+            const x = await answered();
+            const refused = async (sql: string, params: unknown[], expected: Row) => expect(admin.query(sql, params), sql).rejects.toMatchObject(expected);
+            await refused(`INSERT INTO reliance_invalidation ("intentId", "relianceId", "invalidationId", reason, detail, "observedAt", source, "receivedAt") VALUES ($1, $2, gen_random_uuid(), 'scope_changed', 'x', now(), 'reread', now())`,
+              [x.intentId, x.relianceId], { constraint: 'reliance_invalidation_supplied' });
+            await refused(`INSERT INTO reliance_invalidation ("intentId", "relianceId", "invalidationId", reason, detail, "observedAt", source) VALUES ($1, gen_random_uuid(), gen_random_uuid(), 'scope_changed', 'x', now(), 'reread')`,
+              [x.intentId], { constraint: 'reliance_invalidation_answer' }); // only the reliance Billing holds
+            await admin.query(`INSERT INTO reliance_invalidation ("intentId", "relianceId", "invalidationId", reason, detail, "observedAt", source) VALUES ($1, $2, gen_random_uuid(), 'certificate_expired', 'x', now(), 'reread')`,
+              [x.intentId, x.relianceId]);
+            await refused(`INSERT INTO reliance_review ("intentId", reason, kind) VALUES ($1, 'certificate_expired', 'review')`, [x.intentId], { constraint: 'reliance_review_supplied' });
+            await admin.query(`INSERT INTO reliance_review ("intentId", reason) VALUES ($1, 'certificate_expired')`, [x.intentId]);
+            expect(await one(`SELECT kind, "companyId", "disputeId" FROM reliance_review WHERE "intentId" = $1`, [x.intentId])).toEqual({ kind: 'note', companyId: COMPANY, disputeId: x.disputeId });
+            await refused(`INSERT INTO reliance_review ("intentId", reason) VALUES ($1, 'scope_changed')`, [x.intentId], { constraint: 'reliance_review_invalidation' }); // a review needs its invalidation
+            await refused(`UPDATE reliance_watch SET "closedReason" = 'payment_closed' WHERE "intentId" = $1`, [x.intentId], { constraint: 'reliance_watch_state' });
+            await admin.query(`UPDATE reliance_watch SET "paymentState" = 'closed', "closedReason" = 'payment_closed' WHERE "intentId" = $1`, [x.intentId]);
+            await refused(`UPDATE reliance_watch SET "nextAt" = now() WHERE "intentId" = $1`, [x.intentId], { constraint: 'reliance_watch_immutable' });
+            for (const table of P2B_TABLES) {
+              for (const sql of [`DELETE FROM ${table}`, `TRUNCATE ${table} CASCADE`, ...(table === 'reliance_watch' ? [] : [`UPDATE ${table} SET "intentId" = "intentId"`])]) {
+                await refused(sql, [], { code: '23514' });
+                await expect(dbs[0]!.query(sql), sql).rejects.toMatchObject({ code: '42501' });
+              }
+            }
+            await expect(dbs[0]!.query(`UPDATE reliance_watch SET "closedAt" = now()`)).rejects.toMatchObject({ code: '42501' }); // only its progress columns
+          });
         });
       });
 

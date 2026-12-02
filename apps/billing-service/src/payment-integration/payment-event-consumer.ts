@@ -8,9 +8,10 @@ import { PaymentEventOriginRepository, trustedEnvelope, type TrustedPaymentEnvel
 import { RefundCompletionService } from '../refunds/refund-completion.service.js';
 import { LateSuccessService } from '../reconciliation/late-success.service.js';
 import { DisputeLossService } from '../refunds/dispute-loss.service.js';
+import { RelianceInvalidationService } from '../reliance-shadow/reliance-invalidation.service.js';
 
 /** V2 A3M.2: the consumed names and their supported versions come from the event catalog (`events/event-catalog.ts`). */
-const CONSUMED_EVENTS: readonly PaymentEventName[] = CATALOG.filter((c) => c.name.startsWith('payment.') && !c.name.startsWith('payment.dispute.')).map((c) => c.name as PaymentEventName);
+const CONSUMED_EVENTS: readonly PaymentEventName[] = CATALOG.filter((c) => c.name.startsWith('payment.') && !c.name.startsWith('payment.dispute.') && c.name !== 'payment.reliance.invalidated').map((c) => c.name as PaymentEventName);
 /** Core V2 S6c: every name the queue binds (the payment outcomes, Payment's refund completion and, S6e-D, its verified dispute loss). */
 const BOUND_EVENTS: readonly string[] = CATALOG.map((c) => c.name);
 const SUPPORTED_VERSION: ReadonlyMap<string, number> = new Map(CATALOG.map((c) => [c.name, c.version]));
@@ -99,6 +100,8 @@ export class PaymentEventConsumer implements OnApplicationBootstrap, OnModuleDes
     @Optional() @Inject(DisputeLossService) private readonly disputeLosses?: DisputeLossService,
     /** Core V2 S6h-B: present only where reconciliation is mounted (never production); without it a late success is never applied. */
     @Optional() @Inject(LateSuccessService) private readonly lateSuccesses?: LateSuccessService,
+    /** Core V2 R3-F2 M4b P2b: present only with the reliance shadow (off by default, never production); without it EVT-11 is acknowledged and ignored. */
+    @Optional() @Inject(RelianceInvalidationService) private readonly relianceInvalidations?: RelianceInvalidationService,
   ) {}
 
   async onApplicationBootstrap(): Promise<void> {
@@ -202,6 +205,7 @@ export class PaymentEventConsumer implements OnApplicationBootstrap, OnModuleDes
     if (t.name === 'refund.case_completed') return this.processRefundCompletion(event, t, correlationId, who, tag);
     if (t.name === 'payment.dispute.lost') return this.processDisputeLoss(event, t, who, tag);
     if (t.name === 'payment.late_success.recorded') return this.processLateSuccess(event, t, who, tag);
+    if (t.name === 'payment.reliance.invalidated') return this.processRelianceInvalidation(event, t, who, tag);
     let facts: PaymentEventFacts;
     let settledAt: Date;
     try {
@@ -317,6 +321,26 @@ export class PaymentEventConsumer implements OnApplicationBootstrap, OnModuleDes
       throw new PermanentEventFailure(`late_success_${outcome}`);
     }
     this.logger.log(`${tag('late_success_received', 'late_success_replay')} outcome=${outcome}`, who);
+  }
+
+  /**
+   * Core V2 R3-F2 M4b P2b (register EVT-11, BIL-36): Payment's reliance invalidation. INFORMATION ONLY: stored once with its non-financial review (or note),
+   * never a financial decision. Without the reliance shadow it is acknowledged and ignored (nothing could attach it; Payment keeps it, PAY-19 states it).
+   * Malformed, an unknown intent, a binding mismatch or a contradicting statement is permanent (dead-lettered for review). A statement whose PAY-17
+   * answer Billing has not stored yet is recorded as unmatched and acknowledged: the PAY-19 backstop reads it once the answer is stored.
+   */
+  private async processRelianceInvalidation(event: EventEnvelope, t: TrustedPaymentEnvelope, who: Record<string, string>, tag: (b: string, r: string) => string): Promise<void> {
+    if (!this.relianceInvalidations) {
+      this.logger.log(`${tag('reliance_invalidation_ignored', 'reliance_invalidation_replay_ignored')} reason=reliance_shadow_not_enabled`, who);
+      return;
+    }
+    const outcome = await this.relianceInvalidations.consume(event.payload, t.eventId);
+    if (outcome === 'malformed' || outcome === 'unknown_intent' || outcome === 'binding_mismatch' || outcome === 'conflict') {
+      this.logger.error(`${tag('payment_event_dead_letter', 'payment_event_replay_rejected')} classification=permanent reason=reliance_invalidation_${outcome}`, who);
+      if (outcome === 'malformed') throw new MalformedPaymentEventError();
+      throw new PermanentEventFailure(`reliance_invalidation_${outcome}`);
+    }
+    this.logger.log(`${tag('reliance_invalidation_received', 'reliance_invalidation_replay')} outcome=${outcome}`, who);
   }
 
   private async processDisputeLoss(event: EventEnvelope, t: TrustedPaymentEnvelope, who: Record<string, string>, tag: (b: string, r: string) => string): Promise<void> {

@@ -265,6 +265,63 @@
     },
     {
       "source": "payment-service",
+      "name": "payment.reliance.invalidated",
+      "version": 1,
+      "requires": {
+        "detail": {
+          "type": "string"
+        },
+        "disputeId": {
+          "type": "uuid"
+        },
+        "effect": {
+          "type": "enum",
+          "values": [
+            "direct_chargeback_write_off",
+            "recovery_obligation"
+          ]
+        },
+        "intentId": {
+          "type": "uuid"
+        },
+        "invalidationId": {
+          "type": "uuid"
+        },
+        "liveMode": {
+          "type": "boolean"
+        },
+        "observedAt": {
+          "type": "datetime"
+        },
+        "paymentId": {
+          "type": "uuid"
+        },
+        "producer": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "enum",
+          "values": [
+            "certificate_revoked",
+            "registry_ineligible",
+            "certificate_expired",
+            "certificate_inconsistent",
+            "scope_changed",
+            "refund_evidence",
+            "refund_payout_verified"
+          ]
+        },
+        "relianceId": {
+          "type": "uuid"
+        },
+        "statedAt": {
+          "type": "datetime",
+          "nullable": true
+        }
+      }
+    },
+    {
+      "source": "payment-service",
       "name": "payment.succeeded",
       "version": 1,
       "requires": {

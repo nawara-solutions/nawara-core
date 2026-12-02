@@ -101,6 +101,8 @@ export async function createTestApp(opts: {
   paymentRefundClient?: PaymentRefundClient;
   /** Core V2 R3-F2 M4b P1: the reliance shadow's Payment client (only with `BILLING_RELIANCE_SHADOW`). */
   paymentRelianceClient?: PaymentRelianceClient;
+  /** Core V2 R3-F2 M4b P2b: false mounts the shadow without its timer (tests drive passes themselves). */
+  relianceShadowWorker?: boolean;
   paymentDisputeClient?: PaymentDisputeClient;
   fraudHoldReceipts?: FraudHoldReceipts;
   fraudEvidenceFiles?: FraudEvidenceFiles;
@@ -146,6 +148,7 @@ export async function createTestApp(opts: {
         refundRelayReconciler: opts.refundRelayReconciler ?? false,
         paymentReconciliationClient: opts.paymentReconciliationClient ?? unreachablePaymentReconciliation,
         paymentRelianceClient: opts.paymentRelianceClient, // Core V2 R3-F2 M4b P1: used only with BILLING_RELIANCE_SHADOW
+        relianceShadowWorker: opts.relianceShadowWorker,
       }),
       ProbeModule,
     ],
