@@ -1,6 +1,6 @@
 # Core V2 D-R1: fail-closed refund finality
 
-Status: **D-R1A merged (#548) and D-R1B implemented (migration `0037`, the Owner's GO of 2026-11-24, pending the Owner's merge review);
+Status: **D-R1A merged (#548) and D-R1B implemented (migration `0037`, the Owner's GO of 2026-11-24, pending the Owner's merge review when written; merged in #549 (`1a7d2f0`));
 both for development and simulation only.** DO-76 and OD-RLSC-1 stay OPEN. No real provider is certified; no provider is activated;
 nothing here is a production change.
 
