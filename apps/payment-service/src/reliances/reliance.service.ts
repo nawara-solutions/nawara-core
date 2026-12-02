@@ -6,6 +6,7 @@ import { OWNER_COMPANY_AUTHORITY, type OwnerCompanyAuthority, type VerifiedOwner
 import { notFound, operationNotPermitted, paymentError } from '../errors.js';
 import { PAYMENT_MESSAGES } from '../messages.js';
 import { RefundFinalityService, type FinalityBasis, type FinalityCertificateStatus } from '../refunds/refund-finality.service.js';
+import { RELIANCE_SCOPE_EVIDENCE_SQL, RELIANCE_SCOPE_WHERE } from './reliance-scope.js';
 import { invalidReliance, type RelianceEffect, type RelianceOutcome, type RelianceRequestInput } from './reliance-input.js';
 
 /** D5a, D5c (the Owner's decision of 2026-12-01): SIMULATION DEFAULTS, not production guarantees. 0043 enforces the first. */
@@ -46,6 +47,14 @@ export interface RelianceState extends RelianceRow {
   expired: boolean;
 }
 
+/** Core V2 R3-F2 M4b P2a: what PAY-19 states about a reliance's invalidations and monitoring (0044). */
+export interface RelianceMonitoring {
+  state: 'active' | 'awaiting_outcome' | 'closed';
+  closedReason: 'horizon' | 'abandoned' | null;
+  closedAt: Date | null;
+  invalidations: Array<{ id: string; reason: string; detail: string; statedAt: Date | null; observedAt: Date }>;
+}
+
 const refusal = (reason: RelianceRefusalReason) => {
   const e = paymentError(409, 'reliance_scope_not_clean', PAYMENT_MESSAGES.relianceScopeNotClean);
   Object.assign(e.getResponse() as object, { relianceReason: reason });
@@ -58,8 +67,8 @@ const DEAD = new Set(['authorization_expired', 'authorization_refused', 'failed'
 
 /**
  * Core V2 R3-F2 M4b P0 (register PAY-17 to PAY-20; design Revision 15; the Owner's GO of 2026-12-01). DORMANT, DEVELOPMENT AND SIMULATION ONLY:
- * evidence of what a producer's financial effect relies on. No caller exists yet; nothing in Payment reads these rows to decide anything; nothing
- * is emitted, re-evaluated or invalidated. It writes only its own three tables.
+ * evidence of what a producer's financial effect relies on. Nothing in Payment reads these rows to decide anything. It writes only its own three
+ * tables (0044's triggers add the watch row); re-evaluation and invalidation are the P2a evaluator's (`reliance-evaluator.ts`), never this service's.
  *
  * OWNERSHIP comes first on every producer route: a payment (or reliance) whose producer is not the caller is the same 404 as an unknown one, before
  * any replay or conflict answer. Intent ids are per producer, so one producer's id never shows another's.
@@ -126,8 +135,7 @@ export class RelianceService {
     // (`unrouted_capture`) on a settling-capture loss, which Payment cannot derive: one the producer NAMES joins the scope and every check below.
     const scope = (await q.query<{ id: string; status: string }>(
       `SELECT id, status FROM refund_attempt
-        WHERE "paymentId" = $1 AND CASE WHEN $2 = 'late_capture' THEN "captureSpecific" AND "captureFactId" = $3
-                                        ELSE NOT "captureSpecific" OR "captureFactId" = $3 OR id = ANY ($4::uuid[]) END
+        WHERE ${RELIANCE_SCOPE_WHERE}
         ORDER BY id FOR UPDATE`,
       [paymentId, dispute.captureBasis, dispute.captureFactId, input.attempts])).rows;
     await q.query('SELECT pg_advisory_xact_lock_shared(refund_capability_lock_key())'); // LAST (0037)
@@ -136,12 +144,7 @@ export class RelianceService {
     if (scope.some((a) => !DEAD.has(a.status))) throw refusal('attempt_live');
     const failed = scope.filter((a) => a.status === 'failed').map((a) => a.id).sort();
     if (failed.join() !== input.attempts.join()) throw refusal('attempts_mismatch'); // exactly the failed subset of the scope
-    const evidence = (await q.query<{ found: boolean }>(
-      `SELECT EXISTS (SELECT 1 FROM provider_transaction_fact f WHERE f.kind = 'refund' AND f."refundAttemptId" = ANY ($1::uuid[]))
-           OR EXISTS (SELECT 1 FROM refund_allocation l WHERE l."refundAttemptId" = ANY ($1::uuid[]))
-           OR EXISTS (SELECT 1 FROM refund_authorization z WHERE z."refundAttemptId" = ANY ($1::uuid[]) AND (z."completedAt" IS NOT NULL
-                OR EXISTS (SELECT 1 FROM provider_fact_association s WHERE s."refundAuthorizationId" = z.id AND s.status IN ('authorization_pending', 'associated')))) AS found`,
-      [scope.map((a) => a.id)])).rows[0]!;
+    const evidence = (await q.query<{ found: boolean }>(RELIANCE_SCOPE_EVIDENCE_SQL, [scope.map((a) => a.id)])).rows[0]!;
     if (evidence.found) throw refusal('refund_evidence');
     const statements = [];
     for (const id of failed) statements.push({ id, ...(await this.finality.finalityOf(q, id)) });
@@ -191,6 +194,17 @@ export class RelianceService {
         WHERE r.id = $1 AND r.producer = $2 AND p.producer = $2`, [relianceId, caller])).rows[0];
     if (!r) throw notFound();
     return r;
+  }
+
+  /** PAY-19 (P2a, additive): the reliance's watch and its invalidations, in observation order. Called only after `own` proved ownership. */
+  async monitoring(relianceId: string): Promise<RelianceMonitoring> {
+    const w = (await this.db.query<{ state: RelianceMonitoring['state']; closedReason: RelianceMonitoring['closedReason']; closedAt: Date | null }>(
+      `SELECT state, "closedReason", "closedAt" FROM payment_reliance_watch WHERE "relianceId" = $1`, [relianceId])).rows[0];
+    const invalidations = (await this.db.query<RelianceMonitoring['invalidations'][number]>(
+      `SELECT id, reason, detail, "statedAt", "observedAt" FROM payment_reliance_invalidation WHERE "relianceId" = $1 ORDER BY "observedAt", reason`, [relianceId])).rows;
+    // every reliance has a watch (0044: created with it, backfilled before); none would be a broken invariant, never "nothing to state"
+    if (!w) throw new Error(`payment_reliance_watch missing for reliance ${relianceId}`);
+    return { ...w, invalidations };
   }
 
   /** PAY-20: the Company's reliances with no outcome after the bound (D5c), by id. Listed until the producer reports one: time resolves nothing. */

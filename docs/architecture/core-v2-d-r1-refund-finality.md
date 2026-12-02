@@ -560,3 +560,26 @@ None exists. Simulation behaviour is never evidence for a real provider.
 - **OD-DR1-5:** NO-GO. No exception path exists and none is designed.
 - **OD-DR1-6:** conditional GO of 2026-11-28 for one development-only PR, implemented as D-R1D (migration `0039`, §4b), merged as e03295e. Its
   acceptance stays PENDING until the A1 correction (D-R1E: `0040` merged in #553; `0041`, F1-F6) is reviewed and integrated. Recovery never records finality (Q1); the 30 s and 15 min windows are configurable technical defaults that authorize nothing (Q2).
+
+### 4l. R3-F2 M4b P2a: Payment states reliance invalidations (implemented, development and simulation only; INFORMATION ONLY)
+
+The Owner's GO of 2026-12-02 (design Revision 17, independently reviewed: Codex r4 NO FINDINGS; D4, D5 and D7 for P2, P2-C, P2-V, P2-W). Migration `0044`.
+Off by default (`PAYMENT_RELIANCE_EVALUATOR`), refused in production, mounted only with the reliance routes. P3 stays NO-GO; Option A is unchanged and
+Option B stays disabled. Register: PAY-17 to PAY-20 H, EVT-11, PAY-08 J.
+
+- **What it states, and what it never does:** for each recorded reliance not abandoned, on schedule, at most once per reason, why the statement no
+  longer holds. It never writes a reliance outcome, a refund, an attempt, a fact, an allocation or a dispute, and it takes no row lock on any of them:
+  only the capability lock, SHARED (as PAY-08's read), and its own watch row. No reason permits, refuses, holds, releases or corrects anything.
+- **Money:** only `refund_payout_verified` says money moved, and only from Payment's own unconflicted refund fact bound to a scope attempt. A cleared
+  attempt that later pays is `discrepancy` or, under RLSC-1, stays `failed`: the fact decides, never the status. Every weaker signal (a contested fact,
+  a fact matched only by reference, an authorization's evidence, a `discrepancy` or evidence state without such a fact) is `refund_evidence`: review
+  only, money movement not established.
+- **Certificates (P2-W):** `certificate_revoked` for a real revocation (a database row, effective at once whatever its `revokedAt`; a code entry once its
+  `revokedAt` has passed); `registry_ineligible` for a withdrawal by the code registry or the adapter, never called a revocation, checked with only the
+  stored certificate time- and revocation-neutral so its own expiry or revocation can neither decide nor mask it; `certificate_expired` (a note);
+  `certificate_inconsistent` (database mirror only). No certificate event is invented: each reason names what Payment observes now.
+- **Honest limits:** EVAL_INTERVAL is a minimum spacing, not a freshness promise (at most 20 evaluations a minute, oldest first, the backlog logged);
+  a transient state undone between two evaluations is missed; an instance on older code may miss `registry_ineligible`; after the horizon only the
+  existing money-evidence paths see changes. A reliance with no outcome by its horizon waits (`awaiting_outcome`) and is never closed by time.
+- **Delivery:** each new invalidation and its EVT-11 outbox row commit together; PAY-19 states the same list as the lossless backstop. No Billing
+  consumer exists yet (P2b, after this is merged and its main CI passes).

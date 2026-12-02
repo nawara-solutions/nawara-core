@@ -1,11 +1,12 @@
-import { Body, Controller, Get, Header, HttpCode, Inject, Param, ParseUUIDPipe, Post, Query, Req, Res, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Header, HttpCode, Inject, Optional, Param, ParseUUIDPipe, Post, Query, Req, Res, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiQuery, ApiResponse, ApiTags } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { CallerService, RequireServiceOperation, ServiceOperationGuard, ServiceOrUserGuard, ServiceTokenGuard, type CallerRequest } from '@nawara/service-kit';
 import { RELIANCE_OUTCOME_OPERATION, RELIANCE_READ_OPERATION, RELIANCE_RECORD_OPERATION } from '../authorization/caller-admission.policy.js';
 import { operationNotPermitted } from '../errors.js';
+import { RELIANCE_INVALIDATION } from './reliance-contract.js';
 import { normaliseRelianceOutcome, normaliseRelianceRequest } from './reliance-input.js';
-import { RelianceService, type RelianceAttemptRow, type RelianceRow, type RelianceState } from './reliance.service.js';
+import { RelianceService, type RelianceAttemptRow, type RelianceMonitoring, type RelianceRow, type RelianceState } from './reliance.service.js';
 
 const iso = (d: Date | null) => (d ? new Date(d).toISOString() : null);
 
@@ -23,6 +24,12 @@ const representState = (r: RelianceState) => ({
   evaluatedAt: iso(r.evaluatedAt), validUntil: iso(r.validUntil), expired: r.expired,
 });
 
+/** Core V2 R3-F2 M4b P2a: PAY-19's additive invalidation and monitoring fields. */
+const representMonitoring = (m: RelianceMonitoring) => ({
+  invalidations: m.invalidations.map((i) => ({ invalidationId: i.id, reason: i.reason, detail: i.detail, statedAt: iso(i.statedAt), observedAt: iso(i.observedAt) })),
+  monitoring: { state: m.state, closedReason: m.closedReason, closedAt: iso(m.closedAt) },
+});
+
 /**
  * Core V2 R3-F2 M4b P0 (register PAY-17 to PAY-19; the Owner's GO of 2026-12-01). DORMANT, DEVELOPMENT AND SIMULATION ONLY: mounted only where
  * refunds are (never production), each route behind its own operation, which no production configuration may hold. Evidence only: no answer
@@ -33,7 +40,11 @@ const representState = (r: RelianceState) => ({
 @UseGuards(ServiceTokenGuard, ServiceOperationGuard)
 @ApiBearerAuth()
 export class RelianceServiceController {
-  constructor(@Inject(RelianceService) private readonly reliances: RelianceService) {}
+  constructor(
+    @Inject(RelianceService) private readonly reliances: RelianceService,
+    /** Core V2 R3-F2 M4b P2a: present only where the evaluator is mounted; PAY-19 states invalidations and monitoring only then. */
+    @Optional() @Inject(RELIANCE_INVALIDATION) private readonly invalidationVersion?: number,
+  ) {}
 
   @Post('payments/:paymentId/reliances')
   @Header('Cache-Control', 'no-store')
@@ -81,14 +92,19 @@ export class RelianceServiceController {
   @RequireServiceOperation(RELIANCE_READ_OPERATION)
   @ApiOperation({
     summary: "PAY-19: one reliance of the caller's own payment: state (recorded | used | abandoned), outcomeAcceptedAt, evaluatedAt, validUntil and whether it has expired.",
-    description: 'Nothing re-evaluates a reliance yet (P2 is not implemented), so no invalidation is stated: its absence says nothing about the evidence today.',
+    description: 'Core V2 R3-F2 M4b P2a (additive, only where this instance evaluates reliances, i.e. PAY-08 advertises relianceInvalidationVersion 1): '
+      + 'invalidations [{ invalidationId, reason, detail, statedAt, observedAt }] in observation order, and monitoring { state: active | awaiting_outcome | closed, '
+      + 'closedReason, closedAt }. Information only: an invalidation permits, refuses, holds or corrects nothing; only refund_payout_verified states that money moved. '
+      + 'Without these fields nothing is stated: their absence says nothing about the evidence. An empty list says only that nothing was observed so far.',
   })
   @ApiResponse({ status: 200 })
   @ApiResponse({ status: 401 })
   @ApiResponse({ status: 403, description: 'operation_not_permitted: the caller does not hold payment.reliance.read' })
   @ApiResponse({ status: 404, description: "not_found: unknown, or not this caller's (one answer)" })
   async get(@CallerService() caller: string, @Param('relianceId', new ParseUUIDPipe()) relianceId: string) {
-    return representState(await this.reliances.own(caller, relianceId.toLowerCase()));
+    const state = await this.reliances.own(caller, relianceId.toLowerCase());
+    if (this.invalidationVersion === undefined) return representState(state);
+    return { ...representState(state), ...representMonitoring(await this.reliances.monitoring(state.id)) };
   }
 }
 

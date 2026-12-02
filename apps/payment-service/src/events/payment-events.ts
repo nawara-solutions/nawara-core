@@ -12,7 +12,7 @@ export interface EventActor {
 
 /** What caused it (SDD section 11: `cause{type,id}`): the request, webhook event, sweep or resolver run. */
 export interface EventCause {
-  type: 'request' | 'webhook_event' | 'expiry_sweep' | 'attempt_resolver' | 'refund_worker' | 'capture_reconciler'; // Core V2 S6b: the refund worker's runs; S0-C12: the capture reconciler's
+  type: 'request' | 'webhook_event' | 'expiry_sweep' | 'attempt_resolver' | 'refund_worker' | 'capture_reconciler' | 'reliance_evaluator'; // Core V2 S6b: the refund worker's runs; S0-C12: the capture reconciler's
   id: string | null;
 }
 
@@ -38,7 +38,7 @@ export function requestContext(actor: EventActor): EventContext {
 }
 
 /** Context for one run of a background job. The fresh run id doubles as cause id and correlation id. */
-export function jobContext(cause: 'expiry_sweep' | 'attempt_resolver' | 'refund_worker' | 'capture_reconciler'): EventContext {
+export function jobContext(cause: 'expiry_sweep' | 'attempt_resolver' | 'refund_worker' | 'capture_reconciler' | 'reliance_evaluator'): EventContext {
   const runId = randomUUID();
   return { actor: { type: 'system', id: null }, cause: { type: cause, id: runId }, correlationId: runId };
 }
@@ -57,7 +57,7 @@ export type { PaymentEventName };
  * transition can never enqueue a second event. `payment` must be the row AFTER the transition (`RETURNING *`) so `status`
  * and `revision` describe the state the event announces.
  */
-export function paymentEvent(name: Exclude<PaymentEventName, 'refund.case_completed' | 'payment.dispute.opened' | 'payment.dispute.lost' | 'payment.late_success.recorded'>, payment: PaymentRow, ctx: EventContext, extra: Record<string, unknown> = {}): NewEvent {
+export function paymentEvent(name: Exclude<PaymentEventName, 'refund.case_completed' | 'payment.dispute.opened' | 'payment.dispute.lost' | 'payment.late_success.recorded' | 'payment.reliance.invalidated'>, payment: PaymentRow, ctx: EventContext, extra: Record<string, unknown> = {}): NewEvent {
   return {
     id: deterministicEventId(payment.id, name),
     name,
@@ -194,6 +194,24 @@ export function lateSuccessEvent(l: { id: string; attemptId: string; factId: str
       lateSuccessId: l.id, paymentId: payment.id, paymentRequestId: payment.paymentRequestId, producer: payment.producer, organizationId: payment.organizationId,
       purpose: payment.purpose, attemptId: l.attemptId, factId: l.factId, amount: Number(l.amount), currency: l.currency.trim(), paymentStatus: l.paymentStatus,
       recordedAt: new Date(l.recordedAt).toISOString(), liveMode: false,
+    },
+  };
+}
+
+/**
+ * Core V2 R3-F2 M4b P2a (register EVT-11): one NEW reliance invalidation, version 1, once: its id is derived from the invalidation row, so a retried
+ * transaction never enqueues a second event, and the evaluator enqueues it only in the transaction that inserted that row. Information only.
+ */
+export function relianceInvalidatedEvent(i: { id: string; reason: string; detail: string; statedAt: Date | null; observedAt: Date },
+  r: { id: string; intentId: string; producer: string; paymentId: string; disputeId: string; effect: string }, ctx: EventContext): NewEvent {
+  return {
+    id: deterministicEventId(i.id, 'payment.reliance.invalidated'),
+    name: 'payment.reliance.invalidated',
+    correlationId: ctx.correlationId,
+    payload: {
+      invalidationId: i.id, relianceId: r.id, intentId: r.intentId, producer: r.producer, paymentId: r.paymentId, disputeId: r.disputeId, effect: r.effect,
+      reason: i.reason, detail: i.detail, statedAt: i.statedAt ? new Date(i.statedAt).toISOString() : null, observedAt: new Date(i.observedAt).toISOString(),
+      liveMode: false,
     },
   };
 }

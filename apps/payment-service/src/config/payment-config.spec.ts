@@ -37,6 +37,14 @@ describe('loadPaymentConfig', () => {
     );
   });
 
+  it('Core V2 R3-F2 M4b P2a: the reliance evaluator is off by default, opt-in outside production, and refused in production', () => {
+    expect(loadPaymentConfig(BASE_ENV).relianceEvaluator).toBe(false);
+    expect(loadPaymentConfig({ ...BASE_ENV, PAYMENT_RELIANCE_EVALUATOR: 'true' }).relianceEvaluator).toBe(true);
+    const prod = { ...BASE_ENV, ...PROD_REFERENCE, NODE_ENV: 'production', RABBITMQ_URL: 'amqp://broker:5672' };
+    expect(loadPaymentConfig(prod).relianceEvaluator).toBe(false);
+    expect(() => loadPaymentConfig({ ...prod, PAYMENT_RELIANCE_EVALUATOR: 'true' })).toThrow(/PAYMENT_RELIANCE_EVALUATOR must not be enabled when NODE_ENV=production/);
+  });
+
   it('allows the test provider switch outside production', () => {
     const cfg = loadPaymentConfig({ ...BASE_ENV, PAYMENT_TEST_PROVIDER: 'true' });
     expect(cfg.testProviderEnabled).toBe(true);

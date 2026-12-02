@@ -154,6 +154,30 @@ export const PRODUCED_EVENTS = {
       liveMode: { type: 'boolean' },
     },
   },
+  /**
+   * Core V2 R3-F2 M4b P2a (register EVT-11; the Owner's GO of 2026-12-02, D7 for P2; design Revision 17): Payment stated that a recorded reliance's
+   * statement no longer holds for one reason, once per (reliance, reason). Written to the outbox in the transaction that stores the invalidation, and
+   * only when it is new; its id is derived from the invalidation. INFORMATION ONLY: it permits, refuses, holds or corrects nothing, and only
+   * `refund_payout_verified` states that money moved (Payment's own authenticated refund fact). `statedAt` is a time the source states, never the
+   * moment of effect. Development and simulation only (`liveMode` false). No amount, Company or certificate content. Consumers filter on `producer`.
+   */
+  'payment.reliance.invalidated': {
+    version: 1,
+    payload: {
+      invalidationId: { type: 'uuid' },
+      relianceId: { type: 'uuid' },
+      intentId: { type: 'uuid' },
+      producer: { type: 'string' },
+      paymentId: { type: 'uuid' },
+      disputeId: { type: 'uuid' },
+      effect: { type: 'enum', values: ['direct_chargeback_write_off', 'recovery_obligation'] },
+      reason: { type: 'enum', values: ['certificate_revoked', 'registry_ineligible', 'certificate_expired', 'certificate_inconsistent', 'scope_changed', 'refund_evidence', 'refund_payout_verified'] },
+      detail: { type: 'string' },
+      statedAt: { type: 'datetime', nullable: true },
+      observedAt: { type: 'datetime' },
+      liveMode: { type: 'boolean' },
+    },
+  },
 } as const satisfies Readonly<Record<string, ProducedEvent>>;
 
 export const CONSUMED_EVENTS = [] as const satisfies readonly ConsumedEvent[];
