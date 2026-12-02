@@ -583,3 +583,18 @@ Option B stays disabled. Register: PAY-17 to PAY-20 H, EVT-11, PAY-08 J.
   existing money-evidence paths see changes. A reliance with no outcome by its horizon waits (`awaiting_outcome`) and is never closed by time.
 - **Delivery:** each new invalidation and its EVT-11 outbox row commit together; PAY-19 states the same list as the lossless backstop. No Billing
   consumer exists yet (P2b, after this is merged and its main CI passes).
+
+### 4m. R3-F2 M4b P2b: Billing's non-financial reliance reviews (implemented, development and simulation only; NO FINANCIAL AUTHORITY)
+
+The Owner's GO of 2026-12-02 (design Revision 17 §5; D4, D5, D7 for P2, P2-V). Billing migration `0062`; register BIL-36, EVT-11. Only with the reliance
+shadow (`BILLING_RELIANCE_SHADOW`, off by default, refused in production). P3 stays NO-GO; Option A is unchanged.
+
+- **Two inputs, one record:** EVT-11 through the verified Payment consumer, and the PAY-19 backstop for every stored PAY-17 answer. Each invalidation is
+  stored once (by Payment's id and by intent and reason), whichever arrives first; a different statement is a conflict and changes nothing. An event
+  whose PAY-17 answer Billing has not stored yet is recorded as unmatched; the backstop reads it once the answer is stored.
+- **What each means (D4):** a verified late payout is a `money_movement` review linked live to the existing exposure handling, which is unchanged;
+  revocation, withdrawal, inconsistency, a scope change and unresolved refund evidence are `review`s (never proof that money moved); an expiry alone is
+  a `note`. Nothing is acknowledged, resolved, held, released, corrected, overridden or reallocated, and no route can do it.
+- **Unresolved stays unresolved:** the backstop closes a watch only when Payment says its monitoring is `closed`; `awaiting_outcome` (no terminal
+  outcome at Payment) is re-read every 24 hours and never closed by Billing's clock; a Payment that does not evaluate is never read as "no invalidation".
+- **Isolation:** the shadow's own pool and role; no foreign key, trigger or lock on a financial table; audit intents in the same transaction.

@@ -5,6 +5,8 @@ export const PAYMENT_RELIANCE_CLIENT = Symbol('BILLING_PAYMENT_RELIANCE_CLIENT')
 
 /** The only advertised version that is support (PAY-08 J): exactly this number. */
 export const RELIANCE_CONTRACT_VERSION = 1;
+/** Core V2 R3-F2 M4b P2b (PAY-08, P2-C): the only invalidation contract version that is support: exactly this number, a SEPARATE field. */
+export const RELIANCE_INVALIDATION_VERSION = 1;
 export const NOT_CLEAN_REASONS = ['dispute_not_lost', 'capture_mismatch', 'attempts_mismatch', 'attempt_live', 'refund_evidence', 'failure_evidence_unresolved'] as const;
 
 /**
@@ -36,10 +38,34 @@ export type RelianceRecordResult = { kind: 'recorded'; answer: RelianceRecorded 
   | { kind: 'conflict' } | { kind: RelianceFailure };
 export type RelianceOutcomeResult = { kind: 'used'; outcomeAcceptedAt: string } | { kind: 'conflict' } | { kind: RelianceFailure };
 
+/** Core V2 R3-F2 M4b P2a/P2b (EVT-11, PAY-19): Payment's invalidation reasons, exactly. */
+export const INVALIDATION_REASONS = ['certificate_revoked', 'registry_ineligible', 'certificate_expired', 'certificate_inconsistent', 'scope_changed',
+  'refund_evidence', 'refund_payout_verified'] as const;
+export type InvalidationReason = (typeof INVALIDATION_REASONS)[number];
+export interface StatedInvalidation { invalidationId: string; reason: InvalidationReason; detail: string; statedAt: string | null; observedAt: string }
+export type MonitoringState = 'active' | 'awaiting_outcome' | 'closed';
+export interface RelianceMonitoring { state: MonitoringState; closedReason: 'horizon' | 'abandoned' | null; closedAt: string | null }
+/**
+ * PAY-19 read for the P2b backstop. `not_advertised`: the answering instance states no invalidations or monitoring (it does not evaluate): NEVER "no
+ * invalidation". A malformed or mismatched answer is `unrecognized`.
+ */
+export type RelianceReadResult = { kind: 'read'; invalidations: StatedInvalidation[]; monitoring: RelianceMonitoring } | { kind: 'not_advertised' } | { kind: RelianceFailure };
+
 export interface PaymentRelianceClient {
   capability(paymentId: string): Promise<RelianceCapability>;
   record(paymentId: string, request: RelianceRequest): Promise<RelianceRecordResult>;
   used(relianceId: string, intentId: string): Promise<RelianceOutcomeResult>;
+  read(relianceId: string, intentId: string): Promise<RelianceReadResult>;
+  /** P2b: PAY-08's separate `relianceInvalidationVersion`, exactly 1, for the backstop only; never a 404 read as absence. */
+  invalidationCapability(paymentId: string): Promise<RelianceCapability>;
+}
+
+const DETAIL = /^[a-z][a-z0-9_]{0,63}$/;
+/** One stated invalidation, validated field by field (EVT-11 and PAY-19 share it); null when anything is off. */
+export function statedInvalidation(raw: unknown): StatedInvalidation | null {
+  if (!isObject(raw) || !isUuid(raw.invalidationId) || !(INVALIDATION_REASONS as readonly unknown[]).includes(raw.reason) || typeof raw.detail !== 'string'
+    || !DETAIL.test(raw.detail) || !(raw.statedAt === null || isInstant(raw.statedAt)) || !isInstant(raw.observedAt)) return null;
+  return { invalidationId: raw.invalidationId, reason: raw.reason as InvalidationReason, detail: raw.detail, statedAt: raw.statedAt as string | null, observedAt: raw.observedAt };
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -125,6 +151,14 @@ export class HttpPaymentRelianceClient implements PaymentRelianceClient {
     return a.body.relianceContractVersion === RELIANCE_CONTRACT_VERSION ? 'supported' : 'unknown_version';
   }
 
+  async invalidationCapability(paymentId: string): Promise<RelianceCapability> {
+    const a = await this.call('GET', `/payment/payments/${encodeURIComponent(paymentId)}/refunds`);
+    if (a.status !== 200) return failure(a);
+    if (!a.body || a.body.paymentId !== paymentId || !Array.isArray(a.body.attempts)) return 'unrecognized';
+    if (!Object.hasOwn(a.body, 'relianceInvalidationVersion')) return 'not_advertised';
+    return a.body.relianceInvalidationVersion === RELIANCE_INVALIDATION_VERSION ? 'supported' : 'unknown_version';
+  }
+
   async record(paymentId: string, request: RelianceRequest): Promise<RelianceRecordResult> {
     const { intentId, disputeId, effect, captureFactId, attempts } = request;
     const a = await this.call('POST', `/payment/payments/${encodeURIComponent(paymentId)}/reliances`, { intentId, disputeId, effect, captureFactId, attempts });
@@ -152,5 +186,30 @@ export class HttpPaymentRelianceClient implements PaymentRelianceClient {
       return { kind: 'unrecognized' };
     }
     return { kind: 'used', outcomeAcceptedAt: b.outcomeAcceptedAt };
+  }
+
+  /** PAY-19 (P2b backstop): the reliance's invalidations and monitoring, only as this instance states them. */
+  async read(relianceId: string, intentId: string): Promise<RelianceReadResult> {
+    const a = await this.call('GET', `/payment/reliances/${encodeURIComponent(relianceId)}`);
+    if (a.status !== 200) return { kind: failure(a) };
+    const b = a.body;
+    if (!b || b.contractVersion !== RELIANCE_CONTRACT_VERSION || b.relianceId !== relianceId || b.intentId !== intentId) return { kind: 'unrecognized' };
+    const hasI = Object.hasOwn(b, 'invalidations');
+    const hasM = Object.hasOwn(b, 'monitoring');
+    if (!hasI && !hasM) return { kind: 'not_advertised' };
+    if (!hasI || !hasM || !Array.isArray(b.invalidations) || !isObject(b.monitoring)) return { kind: 'unrecognized' };
+    const list = b.invalidations.map(statedInvalidation);
+    if (list.some((i) => i === null)) return { kind: 'unrecognized' };
+    const invalidations = list as StatedInvalidation[];
+    if (new Set(invalidations.map((i) => i.invalidationId)).size !== invalidations.length || new Set(invalidations.map((i) => i.reason)).size !== invalidations.length) {
+      return { kind: 'unrecognized' }; // Payment states each reason once, each id once
+    }
+    const m = b.monitoring;
+    const states: readonly unknown[] = ['active', 'awaiting_outcome', 'closed'];
+    if (!states.includes(m.state) || !(m.closedReason === null || m.closedReason === 'horizon' || m.closedReason === 'abandoned')
+      || !(m.closedAt === null || isInstant(m.closedAt)) || (m.state === 'closed') !== (m.closedReason !== null) || (m.closedReason === null) !== (m.closedAt === null)) {
+      return { kind: 'unrecognized' };
+    }
+    return { kind: 'read', invalidations, monitoring: { state: m.state as MonitoringState, closedReason: m.closedReason as RelianceMonitoring['closedReason'], closedAt: m.closedAt as string | null } };
   }
 }

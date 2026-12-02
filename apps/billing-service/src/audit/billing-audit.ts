@@ -34,7 +34,8 @@ export type BillingAuditAction =
   | 'stalled_work.auth_fault_escalated' | 'stalled_work.auth_fault_exited' // Core V2 G3 (DO-41): Billing-internal credential faults (security)
   | 'reconciliation_case.evidence_followed_up' // Core V2 G2 (DO-75 V2, V3): follow-up evidence of an existing case
   | 'fee_cap.set' | 'fee_delegation.granted' | 'fee_delegation.revoked' // Core V2 G6-A (DO-67): the S3f fee command facts
-  | 'fee_proposal.created' | 'fee_proposal.withdrawn' | 'fee_proposal.approved' | 'fee_proposal.rejected';
+  | 'fee_proposal.created' | 'fee_proposal.withdrawn' | 'fee_proposal.approved' | 'fee_proposal.rejected'
+  | 'reliance_review.opened'; // Core V2 R3-F2 M4b P2b: a non-financial reliance review (or a verified-payout review linked to the existing exposure handling)
 
 /**
  * The catalog actor of a Billing change, from Billing's own verified attribution (the `TransitionContext` the change already records in

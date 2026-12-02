@@ -102,6 +102,7 @@ export type BillingErrorCode =
   // Core V2 S6h-B reconciliation and losses (register BIL-33, BIL-34; R6H-1 to R6H-12)
   | 'invalid_reconciliation_request'
   | 'invalid_stalled_work_request' // Core V2 G3
+  | 'invalid_reliance_review_request' // Core V2 R3-F2 M4b P2b (BIL-36)
   | 'reconciliation_case_not_acknowledgeable'
   | 'reconciliation_case_in_overlap' // Core V2 S0-C14 item 9
   | 'reconciliation_case_in_exposure' // Core V2 S0-C15A item 6

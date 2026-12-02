@@ -102,6 +102,16 @@ export const CONSUMED_EVENTS = [
       currency: { type: 'string' }, paymentStatus: { type: 'string' }, recordedAt: { type: 'datetime' }, liveMode: { type: 'boolean' },
     },
   },
+  // Core V2 R3-F2 M4b P2b (register EVT-11, BIL-36): what `RelianceInvalidationService` requires of Payment's reliance invalidation (information only)
+  {
+    source: 'payment-service', name: 'payment.reliance.invalidated', version: 1,
+    requires: {
+      invalidationId: { type: 'uuid' }, relianceId: { type: 'uuid' }, intentId: { type: 'uuid' }, producer: { type: 'string' }, paymentId: { type: 'uuid' },
+      disputeId: { type: 'uuid' }, effect: { type: 'enum', values: ['direct_chargeback_write_off', 'recovery_obligation'] },
+      reason: { type: 'enum', values: ['certificate_revoked', 'registry_ineligible', 'certificate_expired', 'certificate_inconsistent', 'scope_changed', 'refund_evidence', 'refund_payout_verified'] },
+      detail: { type: 'string' }, statedAt: { type: 'datetime', nullable: true }, observedAt: { type: 'datetime' }, liveMode: { type: 'boolean' },
+    },
+  },
 ] as const satisfies readonly ConsumedEvent[];
 
 export type BillingEventName = keyof typeof PRODUCED_EVENTS;

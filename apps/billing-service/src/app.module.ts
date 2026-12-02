@@ -132,8 +132,8 @@ export class AppModule {
         ReconciliationModule.register(config, overrides.ownerAuthority, { worker: overrides.refundRelayReconciler, paymentReconciliationClient: overrides.paymentReconciliationClient }),
         // Core V2 G3 (DO-31, DO-33, DO-41, DO-42): escalation-only stalled-work review; development and simulation only
         StalledWorkModule.register(config, overrides.ownerAuthority, { worker: overrides.refundRelayReconciler }),
-        // Core V2 R3-F2 M4b P1: the reliance shadow; off by default, never in production, no financial authority
-        RelianceShadowModule.register(config, { worker: overrides.relianceShadowWorker, client: overrides.paymentRelianceClient }),
+        // Core V2 R3-F2 M4b P1/P2b: the reliance shadow and its non-financial reviews (BIL-36); off by default, never in production, no financial authority
+        RelianceShadowModule.register(config, { worker: overrides.relianceShadowWorker, client: overrides.paymentRelianceClient, ownerAuthority: overrides.ownerAuthority }),
       ],
     };
   }

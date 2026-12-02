@@ -580,6 +580,11 @@ export const BILLING_MESSAGES = defineMessages({
     fr: 'La requête de revue des traitements bloqués est invalide.',
     ar: 'طلب مراجعة الأعمال المتوقفة غير صالح.',
   },
+  invalidRelianceReviewRequest: { // Core V2 R3-F2 M4b P2b (BIL-36)
+    en: 'The reliance review request is invalid.',
+    fr: 'La requête de revue des dépendances est invalide.',
+    ar: 'طلب مراجعة الاعتماد غير صالح.',
+  },
   reconciliationCaseNotAcknowledgeable: { // Core V2 S6h-B
     en: 'This reconciliation case is resolved only by its financial evidence, never by an acknowledgement.',
     fr: "Ce dossier de rapprochement n'est résolu que par sa preuve financière, jamais par un accusé de réception.",
