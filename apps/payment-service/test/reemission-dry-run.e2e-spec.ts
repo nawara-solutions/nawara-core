@@ -89,6 +89,7 @@ describeWithEnv('Payment re-emission preparation (real PostgreSQL)', ['TEST_DATA
       '0041_dr1e_recovery_evidence_binding.sql', // Core V2 D-R1E F1-F6: every recovery write bound to stored evidence (no new event or rule)
       '0042_r3f2_refusal_detail.sql', // Core V2 R3-F2: the nullable detail of refund_in_progress (contract only; no rule change)
       '0043_r3f2_m4b_p0_reliance.sql', // Core V2 R3-F2 M4b P0: dormant reliance records (three append-only tables; nothing reads them to decide)
+      '0044_r3f2_m4b_p2a_reliance_invalidation.sql', // Core V2 R3-F2 M4b P2a: reliance invalidation evidence and its watch (information only; nothing reads them to decide)
     ]);
     const cols = await db.query(`SELECT table_name, column_name FROM information_schema.columns WHERE table_name LIKE 'payment_reemission%' ORDER BY table_name, ordinal_position`);
     expect(cols.rows.map((r) => `${r.table_name}.${r.column_name}`)).toStrictEqual([

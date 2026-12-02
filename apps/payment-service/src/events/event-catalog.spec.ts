@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { PaymentRow } from '../payments/payment.types.js';
 import { PRODUCED_EVENTS, renderEventContract, type EventField, type PaymentEventName } from './event-catalog.js';
-import { jobContext, paymentEvent, disputeLostEvent, disputeOpenedEvent, lateSuccessEvent, refundCaseCompletedEvent, requestContext, webhookContext } from './payment-events.js';
+import { jobContext, paymentEvent, disputeLostEvent, disputeOpenedEvent, lateSuccessEvent, refundCaseCompletedEvent, relianceInvalidatedEvent, requestContext, webhookContext } from './payment-events.js';
 
 /** What a payload value must look like for its catalog field (V2 A3M.2). Returns the problems, empty when it conforms. */
 function conformance(payload: Record<string, unknown>, declared: Readonly<Record<string, EventField>>): string[] {
@@ -125,9 +125,28 @@ describe('payment-service event catalog (V2 A3M.2)', () => {
     }
   });
 
+  it('Core V2 R3-F2 M4b P2a: payment.reliance.invalidated matches its catalog entry, with a deterministic id per invalidation, liveMode false, no amount or Company', () => {
+    const r = { id: '77777777-7777-4777-8777-777777777777', intentId: '88888888-8888-4888-8888-888888888888', producer: 'billing-service', paymentId: row.id,
+      disputeId: '99999999-9999-4999-8999-999999999999', effect: 'direct_chargeback_write_off' };
+    for (const statedAt of [null, new Date('2026-12-01T00:00:00.000Z')]) {
+      for (const reason of PRODUCED_EVENTS['payment.reliance.invalidated'].payload.reason.values) {
+        const i = { id: 'abababab-abab-4bab-8bab-abababababab', reason, detail: 'database', statedAt, observedAt: new Date('2026-12-02T10:00:00.000Z') };
+        const ev = relianceInvalidatedEvent(i, r, jobContext('reliance_evaluator'));
+        expect(ev.name).toBe('payment.reliance.invalidated');
+        expect(conformance(JSON.parse(JSON.stringify(ev.payload)) as Record<string, unknown>, PRODUCED_EVENTS['payment.reliance.invalidated'].payload)).toEqual([]);
+        expect(ev.payload).toMatchObject({ invalidationId: i.id, relianceId: r.id, intentId: r.intentId, reason, statedAt: statedAt?.toISOString() ?? null,
+          observedAt: '2026-12-02T10:00:00.000Z', liveMode: false });
+        expect(Object.keys(ev.payload)).not.toEqual(expect.arrayContaining(['amount']));
+        expect(Object.keys(ev.payload).some((k) => /amount|currency|company|organization|certificate|fingerprint/i.test(k))).toBe(false);
+        expect(ev.id).toBe(relianceInvalidatedEvent(i, r, jobContext('reliance_evaluator')).id); // one id per invalidation, whatever the run
+        expect(ev.id).not.toBe(relianceInvalidatedEvent({ ...i, id: 'cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd' }, r, jobContext('reliance_evaluator')).id);
+      }
+    }
+  });
+
   it('every event the builder produces matches its catalog entry, with the extras each call site passes', () => {
     // The extras exactly as the call sites pass them: attempt.service (succeeded, failed), expiry-sweeper (expired).
-    const extras: Record<Exclude<PaymentEventName, 'refund.case_completed' | 'payment.dispute.opened' | 'payment.dispute.lost' | 'payment.late_success.recorded'>, Array<Record<string, unknown>>> = {
+    const extras: Record<Exclude<PaymentEventName, 'refund.case_completed' | 'payment.dispute.opened' | 'payment.dispute.lost' | 'payment.late_success.recorded' | 'payment.reliance.invalidated'>, Array<Record<string, unknown>>> = {
       'payment.created': [{}],
       'payment.succeeded': [{ settledMethod: 'gateway', succeededAt: row.closedAt?.toISOString() }, { settledMethod: 'gateway', succeededAt: undefined }],
       'payment.failed': [{ failureCode: 'card_declined' }, { failureCode: null }],

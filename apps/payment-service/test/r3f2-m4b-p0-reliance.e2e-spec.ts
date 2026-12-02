@@ -804,9 +804,12 @@ describeWithEnv('Core V2 R3-F2 M4b P0: dormant reliance records — real Postgre
 
     it('no other database object reads the reliance tables', async () => {
       const readers = await rows(`SELECT p.proname AS name FROM pg_proc p WHERE p.pronamespace = 'public'::regnamespace AND p.prosrc LIKE '%payment_reliance%' ORDER BY 1`);
-      expect(readers.map((r) => r.name)).toEqual(['payment_reliance_attempt_insert_guard', 'payment_reliance_commit_check', 'payment_reliance_insert_guard', 'payment_reliance_outcome_insert_guard']);
+      // Core V2 R3-F2 M4b P2a (0044) adds only its own guards and watch functions: still no refund, dispute, allocation or reconciliation object
+      expect(readers.map((r) => r.name)).toEqual(['payment_reliance_attempt_insert_guard', 'payment_reliance_commit_check', 'payment_reliance_insert_guard',
+        'payment_reliance_invalidation_guard', 'payment_reliance_outcome_insert_guard', 'payment_reliance_outcome_watch_lock', 'payment_reliance_outcome_watch_resume',
+        'payment_reliance_watch_create', 'payment_reliance_watch_guard']);
       const triggers = await rows(`SELECT DISTINCT tgrelid::regclass::text AS t FROM pg_trigger WHERE NOT tgisinternal AND tgname LIKE 'payment_reliance%' ORDER BY 1`);
-      expect(triggers.map((r) => r.t)).toEqual(['payment_reliance', 'payment_reliance_attempt', 'payment_reliance_outcome']);
+      expect(triggers.map((r) => r.t)).toEqual(['payment_reliance', 'payment_reliance_attempt', 'payment_reliance_invalidation', 'payment_reliance_outcome', 'payment_reliance_watch']);
     });
   });
 

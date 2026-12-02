@@ -12,7 +12,7 @@ import { requestContext } from '../events/payment-events.js';
 import { notFound, paymentError } from '../errors.js';
 import { PAYMENT_MESSAGES } from '../messages.js';
 import { PaymentService } from '../payments/payment.service.js';
-import { RELIANCE_CONTRACT } from '../reliances/reliance-contract.js';
+import { RELIANCE_CONTRACT, RELIANCE_INVALIDATION } from '../reliances/reliance-contract.js';
 import { RefundAttemptService, type CaptureEvidence } from './refund-attempt.service.js';
 import { normaliseRefundRequest } from './refund-input.js';
 import type { RefundAttemptRow } from './refund.types.js';
@@ -41,6 +41,8 @@ export function representRefundAttempt(a: RefundAttemptRow) {
 export class RefundsController implements OnModuleInit {
   /** PAY-08 J: the reliance contract version this instance serves; undefined when its routes are not mounted here. */
   private relianceContractVersion: number | undefined;
+  /** PAY-08 (Core V2 R3-F2 M4b P2a, P2-C): the reliance invalidation contract version; undefined when the evaluator is not mounted here. */
+  private relianceInvalidationVersion: number | undefined;
 
   constructor(
     private readonly refunds: RefundAttemptService,
@@ -54,6 +56,11 @@ export class RefundsController implements OnModuleInit {
       this.relianceContractVersion = this.modules.get<number>(RELIANCE_CONTRACT, { strict: false });
     } catch {
       this.relianceContractVersion = undefined; // ReliancesModule is not in this instance: nothing is advertised
+    }
+    try {
+      this.relianceInvalidationVersion = this.modules.get<number>(RELIANCE_INVALIDATION, { strict: false });
+    } catch {
+      this.relianceInvalidationVersion = undefined; // the evaluator is not in this instance: nothing is advertised
     }
   }
 
@@ -99,7 +106,7 @@ export class RefundsController implements OnModuleInit {
   @UseGuards(ServiceOrUserGuard, ServiceOperationGuard)
   @RequireServiceOperation('payment.read')
   @ApiBearerAuth()
-  @ApiOperation({ summary: 'PAY-08: the refund attempts of a payment and their authoritative state, the refund authorizations with their verified allocations and completion; for its producer, also the refused refund attempt ids, the refund facts not allocated (pending or blocked) and, per refund attempt, its own observations that contradict a refund fact which is not this payment\'s (observationConflicts: the attempt, its own conflict ids, their count and first time; never the fact, its figures, reference or owner) and, per failed refund attempt, one state of the refund evidence left after its failure (failedAttemptEvidence: unmatched_fact, notification_pending, none or unknown; never a fact, notification, figure, reference or owner). Core V2 R3-F2 (additive): each failedAttemptEvidence entry also states, at read time, finality (certified_final or not_final, fail closed) and finalityBasis (certified, no_finality_record, finality_record_inconsistent, certificate_not_in_force, registry_not_final, evidence_unresolved, database_not_final, attempt_not_failed): information only, never an authorization; and each refusal carries refusalDetail (prior_may_still_pay, prior_in_flight, or null). Core V2 R3-F2 B-0 (additive): each failedAttemptEvidence entry also carries certificate: null when the attempt has no finality record consistent with it, otherwise { id, version, expiresAt (or null), status: in_force, revoked, expired, not_yet_valid, not_covering or unregistered } as the database mirror states it at the same read: never the fingerprint or content, never an authorization. Core V2 R3-F2 M4b (additive, producer only): relianceContractVersion (1) when this instance serves the reliance contract (PAY-17 to PAY-19); absent when it does not. It advertises a capability only: it grants nothing, and each route still requires its own operation.' })
+  @ApiOperation({ summary: 'PAY-08: the refund attempts of a payment and their authoritative state, the refund authorizations with their verified allocations and completion; for its producer, also the refused refund attempt ids, the refund facts not allocated (pending or blocked) and, per refund attempt, its own observations that contradict a refund fact which is not this payment\'s (observationConflicts: the attempt, its own conflict ids, their count and first time; never the fact, its figures, reference or owner) and, per failed refund attempt, one state of the refund evidence left after its failure (failedAttemptEvidence: unmatched_fact, notification_pending, none or unknown; never a fact, notification, figure, reference or owner). Core V2 R3-F2 (additive): each failedAttemptEvidence entry also states, at read time, finality (certified_final or not_final, fail closed) and finalityBasis (certified, no_finality_record, finality_record_inconsistent, certificate_not_in_force, registry_not_final, evidence_unresolved, database_not_final, attempt_not_failed): information only, never an authorization; and each refusal carries refusalDetail (prior_may_still_pay, prior_in_flight, or null). Core V2 R3-F2 B-0 (additive): each failedAttemptEvidence entry also carries certificate: null when the attempt has no finality record consistent with it, otherwise { id, version, expiresAt (or null), status: in_force, revoked, expired, not_yet_valid, not_covering or unregistered } as the database mirror states it at the same read: never the fingerprint or content, never an authorization. Core V2 R3-F2 M4b (additive, producer only): relianceContractVersion (1) when this instance serves the reliance contract (PAY-17 to PAY-19); absent when it does not. It advertises a capability only: it grants nothing, and each route still requires its own operation. Core V2 R3-F2 M4b P2a (additive, producer only, a separate capability): relianceInvalidationVersion (1) when this instance also evaluates reliances (EVT-11, PAY-19 invalidations and monitoring); absent when it does not.' })
   @ApiResponse({ status: 200 })
   @ApiResponse({ status: 401 })
   @ApiResponse({ status: 403, description: 'operation_not_permitted' })
@@ -136,6 +143,8 @@ export class RefundsController implements OnModuleInit {
         certificate: e.certificate ? { id: e.certificate.id, version: e.certificate.version, expiresAt: e.certificate.expiresAt, status: e.certificate.status } : null })) } : {}),
       // Core V2 R3-F2 M4b (PAY-08 J, additive): the producer's only; this instance serves the reliance contract. Never an authorization
       ...(relation === 'producer' && this.relianceContractVersion !== undefined ? { relianceContractVersion: this.relianceContractVersion } : {}),
+      // Core V2 R3-F2 M4b P2a (PAY-08, P2-C, additive): a SEPARATE capability, the producer's only; relianceContractVersion is unchanged. Never an authorization
+      ...(relation === 'producer' && this.relianceInvalidationVersion !== undefined ? { relianceInvalidationVersion: this.relianceInvalidationVersion } : {}),
     };
   }
 }

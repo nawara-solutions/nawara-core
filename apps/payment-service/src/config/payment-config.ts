@@ -58,6 +58,12 @@ export interface PaymentConfig extends BaseConfig {
    * process's own setting since Core V2 D-R1E: `cli/refund-response-recovery.ts`.)
    */
   refundResponses: { itemAfterMinutes: number };
+  /**
+   * Core V2 R3-F2 M4b P2a (`PAYMENT_RELIANCE_EVALUATOR`, default false; refused in production; design Revision 17): the reliance evaluator, which
+   * re-evaluates recorded reliances and states invalidations (EVT-11). Mounted only where the reliance routes are (refunds, never production). It
+   * decides nothing: it locks no payment, attempt or fact row and writes only its own two tables and the outbox.
+   */
+  relianceEvaluator: boolean;
   returnUrlAllowlist: string[];
   /** Baseline abuse limits (SDD section 16): requests per minute per authenticated caller. Technical values, no business meaning. */
   rateLimits: { createPerMinute: number; attemptPerMinute: number };
@@ -138,6 +144,10 @@ export function loadPaymentConfig(env: NodeJS.ProcessEnv = process.env): Payment
     if (isPublishedDevelopmentSecret(token)) throw new ConfigError('FILE_SERVICE_TOKEN must not be a development value published in this repository');
     disputeEvidence = { fileServiceUrl: reader.url('FILE_SERVICE_URL', ['http:', 'https:']), fileServiceToken: token };
   }
+  const relianceEvaluator = reader.bool('PAYMENT_RELIANCE_EVALUATOR', false);
+  if (relianceEvaluator && base.isProduction) {
+    throw new ConfigError('PAYMENT_RELIANCE_EVALUATOR must not be enabled when NODE_ENV=production (Core V2 R3-F2 M4b P2a: the reliance evaluator is simulation only)');
+  }
   return {
     ...base,
     databaseUrl,
@@ -158,6 +168,7 @@ export function loadPaymentConfig(env: NodeJS.ProcessEnv = process.env): Payment
     refundResponses: {
       itemAfterMinutes: reader.int('PAYMENT_REFUND_RESPONSE_ITEM_AFTER_MINUTES', { default: 15, min: 1, max: 1_440 }),
     },
+    relianceEvaluator,
     returnUrlAllowlist: (reader.optional('PAYMENT_RETURN_URL_ALLOWLIST', '') ?? '').split(',').map((s) => s.trim()).filter(Boolean),
     rateLimits: {
       createPerMinute: reader.int('PAYMENT_RATE_LIMIT_CREATE_PER_MINUTE', { default: 300, min: 1, max: 100_000 }),

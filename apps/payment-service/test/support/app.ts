@@ -18,6 +18,7 @@ import type { ReceiptAuthority } from '../../src/refunds/receipt-authority.js';
 import { DisputesModule } from '../../src/disputes/disputes.module.js';
 import { ReconciliationModule } from '../../src/reconciliation/reconciliation.module.js';
 import { ReliancesModule } from '../../src/reliances/reliances.module.js';
+import type { RelianceRegistry } from '../../src/reliances/reliance-invalidation.js';
 import type { UnmatchedFactAuthority } from '../../src/reconciliation/unmatched-fact-authority.js';
 import type { DisputeEvidenceFiles } from '../../src/disputes/dispute-evidence-files.js';
 import type { OwnerCompanyAuthority } from '../../src/disputes/owner-company.authority.js';
@@ -91,6 +92,8 @@ export async function createTestApp(opts: {
   evidenceFiles?: DisputeEvidenceFiles;
   /** Core V2 R3-F2 M4b: false leaves ReliancesModule out, as a Payment older than P0 (PAY-08 J then advertises nothing). */
   reliances?: boolean;
+  /** Core V2 R3-F2 M4b P2a: the evaluator's options (mounted only with PAYMENT_RELIANCE_EVALUATOR): no background passes, a test code registry. */
+  evaluator?: { worker?: boolean; registry?: RelianceRegistry };
 }): Promise<TestApp> {
   const logs: Record<string, unknown>[] = [];
   const config = loadPaymentConfig({
@@ -119,7 +122,7 @@ export async function createTestApp(opts: {
       RefundsModule.register(config, { receiptAuthority: opts.receiptAuthority, worker: opts.refundWorker }), // Core V2 S6b: as AppModule
       DisputesModule.register(config, { ownerAuthority: opts.ownerAuthority, evidenceFiles: opts.evidenceFiles }), // Core V2 S6e-D: as AppModule
       ReconciliationModule.register(config, { ownerAuthority: opts.ownerAuthority, unmatchedFactAuthority: opts.unmatchedFactAuthority }), // Core V2 S6h-P: as AppModule
-      ...(opts.reliances === false ? [] : [ReliancesModule.register(config, { ownerAuthority: opts.ownerAuthority })]), // Core V2 R3-F2 M4b P0: as AppModule
+      ...(opts.reliances === false ? [] : [ReliancesModule.register(config, { ownerAuthority: opts.ownerAuthority, evaluatorWorker: opts.evaluator?.worker, registry: opts.evaluator?.registry })]), // Core V2 R3-F2 M4b P0/P2a: as AppModule
       WebhooksModule,
       ...(config.simulation && !config.isProduction ? [SimulationModule] : []), // Core V2 S4f: as AppModule
     ],
