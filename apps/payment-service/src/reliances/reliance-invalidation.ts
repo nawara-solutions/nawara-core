@@ -127,8 +127,8 @@ export interface ScopeObservation {
   scope: ReadonlyArray<{ id: string; status: string; requestedAt: Date }>;
   /** Refund facts bound to a scope attempt, or matching a scope attempt's provider reference. */
   facts: ReadonlyArray<{ id: string; refundAttemptId: string; conflicted: boolean; allocationBlocked: boolean }>;
-  /** A completed or associated authorization on a scope attempt (P0's evidence rule). */
-  authorizationEvidence: boolean;
+  /** The scope attempts with a completed or associated authorization (P0's evidence rule), each judged on its own. */
+  authorizationEvidence: readonly string[];
   /** PAY-08's evidence state of each cleared attempt now (`none` when clean). */
   clearedEvidence: Readonly<Record<string, string>>;
 }
@@ -143,7 +143,7 @@ const DEAD_UNCLEARED = new Set(['authorization_expired', 'authorization_refused'
  *   refund_payout_verified  Payment's OWN authenticated refund fact bound to a scope attempt, with no conflict recorded: whatever the attempt's
  *                           status (`discrepancy`, RLSC-1's `failed`, `succeeded`). The only reason that states money moved;
  *   refund_evidence         any other refund evidence: a conflicted fact, a fact matched only by provider reference, an allocation block, an
- *                           authorization's evidence without a verified fact, a cleared `discrepancy` or evidence state without its own verified
+ *                           attempt's authorization evidence without ITS OWN verified fact, a cleared `discrepancy` or evidence state without its own verified
  *                           fact. Review only: money movement NOT established. Never upgraded to a payout by inference.
  */
 export function scopeInvalidations(o: ScopeObservation): Invalidation[] {
@@ -164,7 +164,7 @@ export function scopeInvalidations(o: ScopeObservation): Invalidation[] {
   const evidence = o.facts.some((f) => scopeIds.has(f.refundAttemptId) && f.conflicted) ? 'fact_conflicted'
     : o.facts.some((f) => !scopeIds.has(f.refundAttemptId)) ? 'reference_only'
       : o.facts.some((f) => f.allocationBlocked) ? 'allocation_blocked'
-        : o.authorizationEvidence && verifiedOwn.size === 0 ? 'authorization_evidence'
+        : o.authorizationEvidence.some((id) => !verifiedOwn.has(id)) ? 'authorization_evidence'
           : [...cleared].some((id) => status.get(id) === 'discrepancy' && !verifiedOwn.has(id)) ? 'discrepancy_without_fact'
             : evidenceState(o, cleared, verifiedOwn);
   if (evidence) out.push({ reason: 'refund_evidence', detail: evidence, statedAt: null });

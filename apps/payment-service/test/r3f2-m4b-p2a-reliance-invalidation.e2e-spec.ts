@@ -510,9 +510,9 @@ describeWithEnv('Core V2 R3-F2 M4b P2a: reliance invalidation evidence — real 
       for (const [i, x] of xs.entries()) {
         await fixture(`UPDATE payment_reliance_watch SET "nextAt" = now() - make_interval(secs => $2) WHERE "relianceId" = $1`, [x.relianceId, 100 + (xs.length - i)]);
       }
-      const first = (await ev.claim())!;
-      expect(first.relianceId).toBe(xs[0]!.relianceId); // the oldest due
-      await fixture(`UPDATE payment_reliance_watch SET "nextAt" = now() - interval '1 hour' WHERE "relianceId" = $1`, [first.relianceId]); // due again
+      const claimed = [(await ev.claim())!.relianceId, (await ev.claim())!.relianceId, (await ev.claim())!.relianceId];
+      expect(claimed).toEqual(xs.slice(0, 3).map((x) => x.relianceId)); // oldest due first, in order
+      await fixture(`UPDATE payment_reliance_watch SET "nextAt" = now() - interval '1 hour' WHERE "relianceId" = ANY ($1::uuid[])`, [claimed]); // due again
       const pass = await ev.drainOnce();
       expect([pass.due, pass.results.length]).toEqual([PASS_LIMIT + 1, PASS_LIMIT]); // one more is due than a pass may take
       expect((await ev.drainOnce()).results.length).toBe(1); // the rest, next pass
@@ -594,6 +594,13 @@ describeWithEnv('Core V2 R3-F2 M4b P2a: reliance invalidation evidence — real 
       expect(await rtTx((c) => c.query(`UPDATE payment_reliance_watch SET tries = 0 WHERE "relianceId" = $1`, [x.relianceId]))).toBe('payment_reliance_watch_immutable');
       expect(await rtTx((c) => c.query(`UPDATE payment_reliance_watch SET state = 'closed', "closedReason" = 'horizon' WHERE "relianceId" = $1`, [x.relianceId])))
         .toBe('payment_reliance_watch_transition'); // used, but its horizon has not passed
+      const none = await reliance({ outcome: null }); // no outcome at all: every comparison is NULL, and NULL never allows a transition
+      for (const reason of ['horizon', 'abandoned']) {
+        expect(await rtTx((c) => c.query(`UPDATE payment_reliance_watch SET state = 'closed', "closedReason" = $2 WHERE "relianceId" = $1`, [none.relianceId, reason])), reason)
+          .toBe('payment_reliance_watch_transition');
+      }
+      expect(await rtTx((c) => c.query(`UPDATE payment_reliance_watch SET state = 'awaiting_outcome' WHERE "relianceId" = $1`, [none.relianceId])))
+        .toBe('payment_reliance_watch_transition'); // its horizon has not passed
     });
 
     it('PAY-19 shows only the caller\'s own reliance: another producer, or an unknown id, is the same 404', async () => {

@@ -9,7 +9,7 @@ import { RefundFinalityService } from '../refunds/refund-finality.service.js';
 import {
   REVIEWED_REGISTRY, certificateInvalidations, scopeInvalidations, type CertifiedStatement, type Invalidation, type RelianceRegistry,
 } from './reliance-invalidation.js';
-import { RELIANCE_SCOPE_EVIDENCE_SQL, RELIANCE_SCOPE_WHERE } from './reliance-scope.js';
+import { RELIANCE_SCOPE_WHERE } from './reliance-scope.js';
 
 /** D5b, D5d (the Owner's decision of 2026-12-02): SIMULATION DEFAULTS, not production retention or guarantees. 0044 pins the same horizon. */
 export const EVAL_INTERVAL_MINUTES = 15;
@@ -141,12 +141,16 @@ export class RelianceEvaluator {
            OR EXISTS (SELECT 1 FROM refund_attempt a WHERE a.id = ANY ($1::uuid[]) AND a."providerRefundId" IS NOT NULL
                         AND a.provider = f.provider AND a."providerRefundId" = f."providerTxnId"))
         ORDER BY f.id`, [ids])).rows;
-    const evidence = (await q.query<{ found: boolean }>(RELIANCE_SCOPE_EVIDENCE_SQL, [ids])).rows[0]!.found;
+    // P0's authorization rule, per attempt: a completed authorization, or a pending or associated provider fact association
+    const authorizationEvidence = (await q.query<{ id: string }>(
+      `SELECT DISTINCT z."refundAttemptId" AS id FROM refund_authorization z WHERE z."refundAttemptId" = ANY ($1::uuid[]) AND (z."completedAt" IS NOT NULL
+         OR EXISTS (SELECT 1 FROM provider_fact_association s WHERE s."refundAuthorizationId" = z.id AND s.status IN ('authorization_pending', 'associated')))
+        ORDER BY 1`, [ids])).rows.map((x) => x.id);
     const clearedEvidence: Record<string, string> = {};
     for (const id of r.attempts) clearedEvidence[id] = (await this.finality.finalityOf(q, id)).state;
     const out = scopeInvalidations({
       evaluatedAt: new Date(r.evaluatedAt), cleared: r.attempts, scope, facts,
-      authorizationEvidence: evidence && facts.length === 0, clearedEvidence,
+      authorizationEvidence, clearedEvidence,
     });
 
     const certified = (await q.query<{

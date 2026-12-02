@@ -105,7 +105,7 @@ const A = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const B = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 const clean = (over: Partial<ScopeObservation> = {}): ScopeObservation => ({
   evaluatedAt: T0, cleared: [A], scope: [{ id: A, status: 'failed', requestedAt: new Date('2026-12-01T00:00:00.000Z') }], facts: [],
-  authorizationEvidence: false, clearedEvidence: { [A]: 'none' }, ...over,
+  authorizationEvidence: [], clearedEvidence: { [A]: 'none' }, ...over,
 });
 
 describe('scope and money reasons', () => {
@@ -142,10 +142,17 @@ describe('scope and money reasons', () => {
     const only = (o: Partial<ScopeObservation>) => reasons(scopeInvalidations(clean(o))).filter((r) => r.startsWith('refund_'));
     expect(only({ facts: [{ id: 'f', refundAttemptId: A, conflicted: true, allocationBlocked: false }] })).toEqual(['refund_evidence:fact_conflicted']);
     expect(only({ facts: [{ id: 'f', refundAttemptId: B, conflicted: false, allocationBlocked: false }] })).toEqual(['refund_evidence:reference_only']);
-    expect(only({ authorizationEvidence: true })).toEqual(['refund_evidence:authorization_evidence']);
+    expect(only({ authorizationEvidence: [A] })).toEqual(['refund_evidence:authorization_evidence']);
     expect(only({ scope: [{ id: A, status: 'discrepancy', requestedAt: T0 }] })).toEqual(['refund_evidence:discrepancy_without_fact']);
     expect(only({ clearedEvidence: { [A]: 'notification_pending' } })).toEqual(['refund_evidence:evidence_notification_pending']);
     expect(only({ clearedEvidence: { [A]: 'Weird State!' } })).toEqual(['refund_evidence:evidence_unknown']);
+  });
+
+  it('one attempt\'s verified payout never explains ANOTHER attempt\'s authorization evidence: both reasons', () => {
+    const two = clean({ scope: [{ id: A, status: 'failed', requestedAt: T0 }, { id: B, status: 'failed', requestedAt: T0 }], cleared: [A, B],
+      clearedEvidence: { [A]: 'none', [B]: 'none' }, facts: [{ id: 'f1', refundAttemptId: A, conflicted: false, allocationBlocked: false }] });
+    expect(reasons(scopeInvalidations({ ...two, authorizationEvidence: [A, B] }))).toEqual(['refund_payout_verified:refund_fact', 'refund_evidence:authorization_evidence']);
+    expect(reasons(scopeInvalidations({ ...two, authorizationEvidence: [A] }))).toEqual(['refund_payout_verified:refund_fact']); // A's own authorization: explained by A's fact
   });
 
   it('a verified fact AND a conflicted one: both reasons (one never hides or upgrades the other)', () => {

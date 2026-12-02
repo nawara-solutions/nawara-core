@@ -81,11 +81,12 @@ BEGIN
   IF NEW.state IS DISTINCT FROM OLD.state THEN
     SELECT * INTO o FROM payment_reliance_outcome WHERE "relianceId" = NEW."relianceId";
     SELECT r."recordedAt" INTO recorded FROM payment_reliance r WHERE r.id = NEW."relianceId";
-    IF NOT (
+    -- IS NOT TRUE: with no outcome, a comparison is NULL, and NULL never allows a transition
+    IF (
          (NEW.state = 'awaiting_outcome' AND OLD.state = 'active' AND o."relianceId" IS NULL AND clock_timestamp() >= recorded + interval '120 days')
       OR (NEW.state = 'active' AND OLD.state = 'awaiting_outcome' AND o."relianceId" IS NOT NULL)
       OR (NEW.state = 'closed' AND NEW."closedReason" = 'abandoned' AND o.outcome = 'abandoned')
-      OR (NEW.state = 'closed' AND NEW."closedReason" = 'horizon' AND o.outcome = 'used' AND clock_timestamp() >= o."outcomeAcceptedAt" + interval '120 days')) THEN
+      OR (NEW.state = 'closed' AND NEW."closedReason" = 'horizon' AND o.outcome = 'used' AND clock_timestamp() >= o."outcomeAcceptedAt" + interval '120 days')) IS NOT TRUE THEN
       RAISE EXCEPTION 'payment_reliance_watch: % -> % is not allowed for this reliance''s outcome and time', OLD.state, NEW.state
         USING ERRCODE = '23514', CONSTRAINT = 'payment_reliance_watch_transition';
     END IF;
