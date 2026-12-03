@@ -99,7 +99,13 @@ describeWithEnv(
       return r.status === 200 && r.json.messages === 0 && r.json.messages_unacknowledged === 0 && r.json.consumers >= 1;
     };
     /** The broker's CUMULATIVE acknowledgement count of audit-service's queue. Sampled, so it may lag, but it never counts an ack that did not happen. */
-    const auditAcks = async (): Promise<number> => Number((await mgmt('GET', `/queues/${vhost()}/${AUDIT_QUEUE}`)).json?.message_stats?.ack ?? 0);
+    const auditAcks = async (): Promise<number> => {
+      const r = await mgmt('GET', `/queues/${vhost()}/${AUDIT_QUEUE}`);
+      const ack = r.json?.message_stats?.ack;
+      // strict: a failed response or a missing counter is an error, never a zero (Audit has acknowledged many deliveries by then)
+      if (r.status !== 200 || typeof ack !== 'number' || !Number.isInteger(ack) || ack < 1) throw new Error(`no valid acknowledgement counter (status ${r.status})`);
+      return ack;
+    };
     /** A settled baseline: two equal readings a sampling interval apart (nothing still being acknowledged). */
     async function settledAcks(): Promise<number> {
       let prev = await auditAcks();
