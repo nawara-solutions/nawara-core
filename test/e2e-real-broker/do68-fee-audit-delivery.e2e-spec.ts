@@ -83,6 +83,36 @@ describeWithEnv(
     let operatorToken = '';
     let operatorId = '';
     const products: string[] = [];
+    /** Every secret this suite handled (bearers, step-up and enrollment tokens, one-time codes, TOTP secrets, the password): none may reach Audit. */
+    const secrets: string[] = [PASSWORD];
+    const AUDIT_QUEUE = 'audit-service.audit';
+    const mgmt = async (method: 'GET' | 'PUT' | 'DELETE', path: string, body?: unknown) => {
+      const m = new URL(env.TEST_RABBITMQ_MGMT_URL);
+      const r = await fetch(`${m.origin}/api${path}`, { method: method as string, headers: { authorization: `Basic ${Buffer.from(`${decodeURIComponent(m.username)}:${decodeURIComponent(m.password)}`).toString('base64')}`, 'content-type': 'application/json' },
+        ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
+      return { status: r.status, json: await r.json().catch(() => null) as any };
+    };
+    const vhost = () => encodeURIComponent(decodeURIComponent(new URL(env.TEST_RABBITMQ_URL).pathname.slice(1)) || '/');
+    /** Audit has CONSUMED and ACKNOWLEDGED everything delivered to it: nothing ready, nothing unacknowledged (the management API's view). */
+    const auditQueueIdle = async () => {
+      const r = await mgmt('GET', `/queues/${vhost()}/${AUDIT_QUEUE}`);
+      return r.status === 200 && r.json.messages === 0 && r.json.messages_unacknowledged === 0 && r.json.consumers >= 1;
+    };
+    /** Auth's OWN live answer for this bearer on the Platform (`GET /auth/platform-access/:id`): the decision Billing relies on. */
+    const authAllows = async (token: string) => (await call(URL_.auth, 'GET', token, `/auth/platform-access/${PLATFORM}`)).status === 200;
+    /** This suite's fee intents in audit-service's dead letters, inspected without consuming: all held unacked, then requeued together. */
+    async function deadFeeLetters(): Promise<string[]> {
+      const ch = await amqpConn.createChannel();
+      const held: import('amqplib').GetMessage[] = [];
+      try {
+        for (let m = await ch.get('audit-service.audit.dead', { noAck: false }); m; m = await ch.get('audit-service.audit.dead', { noAck: false })) held.push(m);
+      } finally {
+        for (const m of held) ch.nack(m, false, true);
+        await ch.close().catch(() => undefined);
+      }
+      const ids = new Set((await intents()).map((i) => i.id));
+      return held.map((m) => String(m.properties.messageId ?? '')).filter((id) => ids.has(id));
+    }
     const authRead = generateServiceToken();
     const billingRef = generateServiceToken();
     const producerToken = generateServiceToken();
@@ -106,6 +136,7 @@ describeWithEnv(
       await nextTotpStep();
       const su = await call(URL_.auth, 'POST', ownerToken, '/auth/admin/step-up', { purpose, method: 'totp', code: totp(ownerTotp) });
       expect(su.status, JSON.stringify(su.json)).toBe(200);
+      secrets.push(su.json.stepUpToken);
       return su.json.stepUpToken as string;
     }
     /** An Auth-issued one-time code, read from Auth's own disposable outbox (as stage21c3 does); never logged. */
@@ -116,6 +147,7 @@ describeWithEnv(
         code = rows[0]?.code ?? '';
         return code.length === 6;
       }, 15_000, `${event} for the operator`);
+      secrets.push(code);
       return code;
     }
     async function ownerLogin(email: string): Promise<{ token: string; secret: string }> {
@@ -124,6 +156,7 @@ describeWithEnv(
       const begin = await call(URL_.auth, 'POST', null, '/auth/admin/enroll/totp', { enrollmentToken: start.json.enrollmentToken });
       const confirm = await call(URL_.auth, 'POST', null, '/auth/admin/enroll/totp/confirm', { enrollmentToken: start.json.enrollmentToken, factorId: begin.json.factorId, code: totp(begin.json.secret) });
       expect(confirm.status, JSON.stringify(confirm.json)).toBe(200);
+      secrets.push(start.json.enrollmentToken, begin.json.secret, confirm.json.accessToken, ...(confirm.json.refreshToken ? [confirm.json.refreshToken] : []));
       return { token: confirm.json.accessToken as string, secret: begin.json.secret as string };
     }
     /** Everything Billing's audit intents became in the live audit-service. */
@@ -243,6 +276,7 @@ describeWithEnv(
       const login = await call(URL_.auth, 'POST', null, '/auth/admin/login/operator/verify-code', { email: OPERATOR_EMAIL, code: await issuedCode('admin.operator_code_issued', operatorId) });
       expect(login.status, JSON.stringify(login.json)).toBe(200);
       operatorToken = login.json.accessToken;
+      secrets.push(operatorToken, ...(login.json.refreshToken ? [login.json.refreshToken] : []), producerToken.token);
     }, 300_000);
 
     afterAll(async () => {
@@ -262,10 +296,12 @@ describeWithEnv(
 
     it('refusals by the REAL Auth write nothing: an Owner of another Company, an unassigned operator, a service credential and no bearer', async () => {
       const before = await countIntents();
+      // Auth's OWN live decision first: neither the other Company's Owner nor the unassigned operator may act on this Platform; the Owner may
+      expect([await authAllows(ownerToken), await authAllows(otherOwnerToken), await authAllows(operatorToken)]).toEqual([true, false, false]);
       expect((await billingCall('PUT', otherOwnerToken, capPath, { amount: 500 })).status).toBe(404); // another Company's Platform: the collapsed 404
       expect((await billingCall('POST', otherOwnerToken, delegationsPath, { operatorUserId: operatorId })).status).toBe(404);
       const unassigned = await billingCall('POST', operatorToken, proposalsPath, { organizationId: ORG, productId: products[0], amount: 100 });
-      expect([403, 404], JSON.stringify(unassigned.json)).toContain(unassigned.status); // no Platform assignment: Auth places nothing here
+      expect(unassigned.status, JSON.stringify(unassigned.json)).toBe(404); // Billing's guard asks Auth's /auth/platform-access first: the collapsed 404
       expect((await billingCall('PUT', producerToken.token, capPath, { amount: 500 })).status).toBe(401); // a service credential is never an Owner
       expect((await call(URL_.billing, 'PUT', null, capPath, { amount: 500 })).status).toBe(401);
       expect(await countIntents()).toBe(before);
@@ -286,6 +322,7 @@ describeWithEnv(
     it('the operator\'s Platform assignment is Auth\'s; without a Billing delegation a proposal is still refused and writes nothing', async () => {
       const grant = await call(URL_.auth, 'POST', ownerToken, `/auth/admin/operators/${operatorId}/platform-assignments`, { platformId: PLATFORM }, { 'x-step-up-token': await stepUp('platform_assignment.grant') });
       expect(grant.status, JSON.stringify(grant.json)).toBe(201);
+      expect(await authAllows(operatorToken)).toBe(true); // Auth now places the operator on the Platform
       const before = await countIntents();
       const r = await billingCall('POST', operatorToken, proposalsPath, { organizationId: ORG, productId: products[0], amount: 100 });
       expect([r.status, r.json?.code], JSON.stringify(r.json)).toEqual([403, 'operation_not_permitted']);
@@ -316,15 +353,17 @@ describeWithEnv(
       const revoke = await call(URL_.auth, 'DELETE', ownerToken, `/auth/admin/operators/${operatorId}/platform-assignments/${PLATFORM}`, undefined,
         { 'x-step-up-token': await stepUp('platform_assignment.revoke') });
       expect([200, 204], JSON.stringify(revoke.json)).toContain(revoke.status);
+      expect(await authAllows(operatorToken)).toBe(false); // Auth's own live answer after the revocation
       const before = await countIntents();
       const proposalsBefore = (await q('billing', `SELECT 1 FROM fee_proposal`)).length;
       const r = await billingCall('POST', operatorToken, proposalsPath, { organizationId: ORG, productId: products[0], amount: 100 });
-      expect([403, 404], JSON.stringify(r.json)).toContain(r.status); // Auth no longer places the operator on the Platform: Billing must not decide alone
+      expect(r.status, JSON.stringify(r.json)).toBe(404); // Billing's guard follows Auth's live answer; its own delegation is still active
       expect(await countIntents()).toBe(before);
       expect((await q('billing', `SELECT 1 FROM fee_proposal`)).length).toBe(proposalsBefore);
       const regrant = await call(URL_.auth, 'POST', ownerToken, `/auth/admin/operators/${operatorId}/platform-assignments`, { platformId: PLATFORM },
         { 'x-step-up-token': await stepUp('platform_assignment.grant') });
       expect([200, 201], JSON.stringify(regrant.json)).toContain(regrant.status);
+      expect(await authAllows(operatorToken)).toBe(true);
     }, 120_000);
 
     it('fee_delegation.revoked: once; revoking again adds nothing, and the operator can no longer propose', async () => {
@@ -384,6 +423,48 @@ describeWithEnv(
       await waitFor(async () => (await stored()).filter((r) => r.eventId === pending.id).length === 1, 60_000, `recorded after the restart\n${tails()}`);
     }, 150_000);
 
+    it('retry: Billing\'s relay is REFUSED by the broker (its topic grant withdrawn on this test broker), retries, and after the grant returns the intent is recorded once', async () => {
+      const path = `/topic-permissions/${vhost()}/billing-service`;
+      const [grant] = (await mgmt('GET', path)).json as Array<{ exchange: string; write: string; read: string }>;
+      expect(grant!.write).toContain('audit\\.fee_cap\\.set');
+      expect((await mgmt('PUT', path, { exchange: grant!.exchange, write: '^$', read: grant!.read })).status).toBeLessThan(300);
+      // RabbitMQ caches a channel's topic decisions: close Billing's connections, so it reconnects under the withdrawn grant
+      const conns = ((await mgmt('GET', '/connections')).json as Array<{ name: string; user: string }>).filter((c) => c.user === 'billing-service');
+      expect(conns.length).toBeGreaterThan(0);
+      for (const c of conns) await mgmt('DELETE', `/connections/${encodeURIComponent(c.name)}`);
+      let id = '';
+      try {
+        expect((await billingCall('PUT', ownerToken, capPath, { amount: 1600 })).status).toBe(201);
+        id = (await intents()).at(-1)!.id;
+        // refused at least once: the row carries a failed attempt and is still unpublished
+        await waitFor(async () => { const [r] = await q<{ attempts: number; publishedAt: Date | null }>('billing', `SELECT attempts, "publishedAt" FROM outbox WHERE id = $1`, [id]); return r!.attempts >= 1 && r!.publishedAt === null; }, 30_000, `the relay's publish refused\n${tails()}`);
+      } finally {
+        expect((await mgmt('PUT', path, grant)).status).toBeLessThan(300);
+      }
+      await waitFor(async () => (await stored()).filter((r) => r.eventId === id).length === 1, 120_000, `recorded after the relay's retry\n${tails()}`);
+    }, 180_000);
+
+    it('in-flight crash: audit-service KILLED while holding an unacknowledged delivery (its insert blocked); the broker redelivers and it is recorded once', async () => {
+      const lock = await pools.audit!.connect();
+      let id = '';
+      try {
+        await lock.query('BEGIN');
+        await lock.query('LOCK TABLE audit_record IN ACCESS EXCLUSIVE MODE');
+        expect((await billingCall('PUT', ownerToken, capPath, { amount: 1700 })).status).toBe(201);
+        id = (await intents()).at(-1)!.id;
+        await waitFor(async () => { const r = await mgmt('GET', `/queues/${vhost()}/${AUDIT_QUEUE}`); return r.json?.messages_unacknowledged >= 1; }, 30_000, 'Audit holds the delivery unacknowledged');
+        await audit.kill(); // SIGKILL: no ack, no drain
+      } finally {
+        await lock.query('ROLLBACK').catch(() => undefined);
+        lock.release();
+      }
+      expect((await stored()).some((r) => r.eventId === id)).toBe(false);
+      audit = spawnService('audit', AUDIT_DIR, auditEnv);
+      await waitForHealth(`${URL_.audit}/health`, 30_000);
+      await waitFor(async () => (await stored()).filter((r) => r.eventId === id).length === 1, 60_000, `redelivered and recorded once\n${tails()}`);
+      await waitFor(auditQueueIdle, 30_000, 'the redelivery acknowledged');
+    }, 150_000);
+
     it('duplicates: a relay crash between the broker\'s confirm and the stamp re-sends the SAME envelope (Billing\'s own identity): recorded once', async () => {
       // A published row can never be re-armed (the kit's database guard refuses it), so the duplicate is sent exactly as the relay would: the
       // row's own envelope (`outboxEnvelope`, serialization pipeline v1) through the kit's bus, as billing-service. As stage21c2 does for Auth.
@@ -397,7 +478,9 @@ describeWithEnv(
       } finally {
         await bus.close();
       }
-      await new Promise((r) => setTimeout(r, 3000));
+      // both copies CONSUMED and ACKNOWLEDGED by Audit (not merely confirmed by the broker), and neither dead-lettered
+      await waitFor(auditQueueIdle, 60_000, `audit-service consumed both duplicates\n${tails()}`);
+      expect(await deadFeeLetters()).toEqual([]);
       expect((await stored()).filter((r) => r.eventId === row!.id).length).toBe(1);
     }, 90_000);
 
@@ -418,17 +501,12 @@ describeWithEnv(
       expect(await q('audit', `SELECT 1 FROM audit_record r JOIN audit_record_scope s ON s."recordId" = r.id WHERE r.action LIKE 'fee_%' AND r."producerIdentityVerified" IS NOT TRUE`)).toEqual([]);
     }, 60_000);
 
-    it('no fee intent was dead-lettered by audit-service, and no audit record carries a token, a code or a bearer', async () => {
-      const ch = await amqpConn.createChannel();
-      const dead: string[] = [];
-      for (let m = await ch.get('audit-service.audit.dead', { noAck: false }); m; m = await ch.get('audit-service.audit.dead', { noAck: false })) {
-        dead.push(m.content.toString());
-        ch.nack(m, false, true);
-      }
-      await ch.close();
-      expect(dead.filter((d) => d.includes('fee_'))).toEqual([]);
-      const text = JSON.stringify(await q('audit', `SELECT changes FROM audit_record WHERE action LIKE 'fee_%'`));
-      for (const s of [ownerToken, operatorToken, otherOwnerToken, producerToken.token]) expect(text.includes(s)).toBe(false);
+    it('no fee intent was dead-lettered by audit-service, and no Audit row or scope carries any token, code, TOTP secret or the password this suite handled', async () => {
+      expect(await deadFeeLetters()).toEqual([]);
+      // EVERY persisted Audit row (all sources, all columns, scopes included) against every secret this suite handled
+      const text = JSON.stringify(await q('audit', `SELECT row_to_json(r) FROM audit_record r`)) + JSON.stringify(await q('audit', `SELECT row_to_json(s) FROM audit_record_scope s`));
+      expect(secrets.length).toBeGreaterThan(10);
+      for (const secret of secrets) expect(text.includes(secret), 'a secret reached Audit').toBe(false);
     }, 30_000);
   },
 );
