@@ -10,7 +10,8 @@ import amqp, { type ChannelModel, type ConsumeMessage } from 'amqplib';
  * Payment process (and publish every GENUINE Payment message) as a disposable broker user named `payment-service`, created through the
  * management API for one test file and deleted at its end. Its permissions are Payment's own: the producer role of
  * `infra/rabbitmq/provision.sh` (configure and write `nawara.events`, read nothing) and the topic grant the S1d-1 generator computes from
- * the repository's event contracts, audit catalog and reviewed activation file: never `^audit\.`, `.*` or another shortcut. A user of that
+ * the repository's event contracts, audit catalog and reviewed activation file, with ONLY Payment's own domain events activated for this
+ * isolated test broker (Core V2 DO-47: production keeps them inactive): never `^audit\.`, `.*` or another shortcut. A user of that
  * name that already exists is never overwritten (the suite refuses to start). Its password is random and never printed. The test's own
  * `guest` connection stays what it always was: an identity Billing must NOT trust for Payment events.
  */

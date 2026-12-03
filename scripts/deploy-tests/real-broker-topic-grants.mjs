@@ -6,8 +6,9 @@
 // contracts, audit catalog and reviewed activation file; the broker's effective grants are read back with rabbitmqctl and compared with
 // it. Publishes go through the REAL service-kit bus under each service identity; every refusal is observed as the broker's own channel
 // error (ACCESS_REFUSED 403 / PRECONDITION_FAILED 406), never a client-side check, and an observer queue bound to `#` proves a refused
-// message was never routed. Two TEST-ONLY variants of the script (Auth domain events active; a Payment grant without one event) are the
-// real script with only its generated block re-rendered by the real renderer: the production activation file is never changed.
+// message was never routed. Three TEST-ONLY variants of the script (Billing and Payment domain events active, DO-47, under which the
+// publish scenarios run; Auth domain events active; a Payment grant without one event) are the real script with only its generated block
+// re-rendered by the real renderer: the production activation file is never changed, and the final state is the production policy.
 // Payloads are synthetic (`{ synthetic: true }`): no code, credential or personal data. Secrets are never printed.
 // Core V2 OD-BRK-2a: Notification is provisioned only through its real topology gate (a TEST-ONLY, root-owned, inactive latch in the run's
 // own directory, lib/test-latch.mjs), holds the ISOLATED consumer role (no `nawara.events.dlx`) and subscribes with its isolated topology.
@@ -35,6 +36,10 @@ const CATALOG = readFileSync(join(root, 'libs/audit-contract/src/catalog.ts'), '
 const ACTIVATION = JSON.parse(readFileSync(join(root, ACTIVATION_FILE), 'utf8'));
 const generate = (over = {}) => generateTopicPermissions({ contracts: CONTRACTS, auditCatalog: CATALOG, apps: APPS, activation: ACTIVATION, ...over }).identities;
 const GEN = generate();
+// Core V2 DO-47: Billing and Payment are not deployed, so the production file keeps their domain events INACTIVE (GEN). The publish scenarios
+// below run on this disposable broker under a TEST-ONLY variant activating exactly those two families (GEN_BP); the file is never changed.
+const BP_ACTIVE = { ...ACTIVATION, domainEvents: { ...ACTIVATION.domainEvents, 'billing-service': 'active', 'payment-service': 'active' } };
+const GEN_BP = generate({ activation: BP_ACTIVE });
 const ALL = Object.keys(GEN).sort();
 const PRODUCERS = ['auth-service', 'billing-service', 'file-service', 'organization-service', 'payment-service', 'release-service'];
 const contractOf = (svc) => JSON.parse(CONTRACTS[svc]);
@@ -274,18 +279,32 @@ test('consumers: Audit binds `audit.#`, Billing its four Payment events and Noti
   assert.match(bindings, /^nawara\.events\.dlx\tbilling\.payment-events\.dead\t$/m);
 });
 
+// after the consumers test: it declares `nawara.events`, so a refusal is the broker's 403 and not a missing exchange's 404
+test('DO-47: under the production file Billing and Payment domain events are refused by the broker; the TEST-ONLY variant activates exactly those two families', async () => {
+  const domainOf = (svc) => contractOf(svc).produces.map((e) => e.name).sort();
+  for (const svc of ['billing-service', 'payment-service']) {
+    assert.equal(GEN[svc].domainEvents, 'inactive');
+    for (const key of domainOf(svc)) assertTopicRefused(await rawPublish(svc, 'nawara.events', key), `${svc} ${key} under the production file`);
+  }
+  assert.equal(provision(variantScript('billing-payment-active', { activation: BP_ACTIVE }), 'billing-service payment-service').code, 0);
+  // every identity: Billing and Payment hold the variant's grants, every other one exactly its production grants
+  assertGrantsAre({ ...GEN, 'billing-service': GEN_BP['billing-service'], 'payment-service': GEN_BP['payment-service'] }, ALL);
+  for (const svc of ALL.filter((x) => !['billing-service', 'payment-service'].includes(x))) assert.deepEqual(GEN_BP[svc], GEN[svc], `${svc} is unchanged by the variant`);
+  assert.deepEqual(JSON.parse(readFileSync(join(root, ACTIVATION_FILE), 'utf8')), ACTIVATION, 'the production activation file is untouched');
+});
+
 test('producers: each of the six publishes EVERY key of its generated grant, carried with its own user_id', async () => {
   const sent = new Map();
   for (const svc of PRODUCERS) {
     const b = bus(svc);
-    for (const key of GEN[svc].write.keys) {
+    for (const key of GEN_BP[svc].write.keys) {
       const e = event(key, svc);
       await b.publish(e); // resolves only on the broker's confirm
       sent.set(e.id, { svc, key });
     }
   }
   // every generated write key, exactly once (the literal 63 had gone stale as stages added actions; the per-service counts are pinned above)
-  assert.equal(sent.size, PRODUCERS.reduce((n, svc) => n + GEN[svc].write.keys.length, 0));
+  assert.equal(sent.size, PRODUCERS.reduce((n, svc) => n + GEN_BP[svc].write.keys.length, 0));
   assert.ok(await until(async () => [...sent.keys()].every((id) => tapped.has(id))), 'every authorized publish is routed');
   for (const [id, { svc, key }] of sent) assert.deepEqual(tapped.get(id), { key, userId: svc });
   // delivery: Audit receives every audit action; Billing exactly the four Payment events it binds (never payment.created)
@@ -308,13 +327,13 @@ const OTHER_AUDIT = { 'auth-service': 'audit.payment.succeeded', 'billing-servic
 test('refusals: every producer is refused by the BROKER for a foreign domain event, a foreign audit action, an unknown key, a suffix and a prefix variant, and other exchanges; nothing refused is routed', async () => {
   const refusedIds = [];
   for (const svc of PRODUCERS) {
-    const own = GEN[svc].write.keys[0];
+    const own = GEN_BP[svc].write.keys[0];
     const cases = [
       ['a foreign domain event', OTHER_DOMAIN[svc]], ['a foreign audit action', OTHER_AUDIT[svc]], ['an unknown event', 'unknown.synthetic_event'],
       ['a suffix variant', `${own}.x`], ['a prefix variant', `x.${own}`], ['a wildcard key', 'audit.#'], ['the empty key', ''],
     ];
     for (const [what, key] of cases) {
-      assert.ok(!GEN[svc].write.keys.includes(key), `${svc} ${what} is not in its grant`);
+      assert.ok(!GEN_BP[svc].write.keys.includes(key), `${svc} ${what} is not in its grant`);
       const id = randomUUID();
       refusedIds.push(id);
       assertTopicRefused(await rawPublish(svc, 'nawara.events', key, { messageId: id }), `${svc} ${what} (${key || '<empty>'})`);
@@ -334,8 +353,8 @@ test('Auth: the twelve inactive domain events (code-bearing ones included) are r
   for (const key of AUTH_DOMAIN) assertTopicRefused(await rawPublish('auth-service', 'nawara.events', key), `auth-service ${key}`);
 });
 
-test('Payment: its five events and five audit actions publish; the unregistered re-emission action, other services\' keys and any topic READ are refused', async () => {
-  assert.ok(GEN['payment-service'].write.keys.includes('payment.created'));
+test('Payment (test variant, DO-47): its domain events and audit actions publish; the unregistered re-emission action, other services\' keys and any topic READ are refused', async () => {
+  assert.ok(GEN_BP['payment-service'].write.keys.includes('payment.created') && !GEN['payment-service'].write.keys.includes('payment.created')); // test variant only (DO-47)
   assertTopicRefused(await rawPublish('payment-service', 'nawara.events', 'audit.payment.event_reemitted'), 'payment-service audit.payment.event_reemitted');
   for (const key of ['membership.approved', 'invoice.created', 'audit.company.created', 'audit.file.deleted', 'audit.release.published', 'audit.owner.factor_enrolled']) {
     assertTopicRefused(await rawPublish('payment-service', 'nawara.events', key), `payment-service ${key}`);
@@ -474,7 +493,7 @@ test('R1: a re-emission publishes under Payment\'s ordinary grant with the origi
   c.produces = c.produces.filter((e) => e.name !== 'payment.expired');
   const billing = contractOf('billing-service'); // the generator fails closed while a consumer still declares the removed event
   billing.consumes = billing.consumes.filter((e) => e.name !== 'payment.expired');
-  const narrowed = variantScript('payment-without-expired', { contracts: { ...CONTRACTS, 'payment-service': JSON.stringify(c), 'billing-service': JSON.stringify(billing) } });
+  const narrowed = variantScript('payment-without-expired', { activation: BP_ACTIVE, contracts: { ...CONTRACTS, 'payment-service': JSON.stringify(c), 'billing-service': JSON.stringify(billing) } });
   assert.equal(provision(narrowed, 'payment-service').code, 0);
   const narrowedWrite = new RegExp(effectiveGrants().topic['payment-service'].write); // evaluated as the broker does
   assert.ok(!narrowedWrite.test('payment.expired') && narrowedWrite.test('payment.succeeded') && narrowedWrite.test('audit.payment.expired'));
@@ -482,9 +501,11 @@ test('R1: a re-emission publishes under Payment\'s ordinary grant with the origi
   const refused = await reemission(out).re.reemit({ eventId: out.id, eventName: out.name, reason: 'certification' });
   assert.deepEqual(refused.publish, { outcome: 'failed', stage: 'refused' }, 'the broker\'s 403 is a definite refusal, not uncertain');
   assert.equal(tapped.has(out.id), false);
-  // the production script restores exactly the generated grant
+  // the production script restores exactly the generated PRODUCTION grant (DO-47: no Payment domain event), and the test variant is re-applied
   assert.equal(provision(SCRIPT, 'payment-service').code, 0);
   assert.equal(effectiveGrants().topic['payment-service'].write, GEN['payment-service'].write.regex);
+  assertTopicRefused(await rawPublish('payment-service', 'nawara.events', 'payment.succeeded'), 'payment-service under the production script');
+  assert.equal(provision(variantScript('billing-payment-active', { activation: BP_ACTIVE }), 'payment-service').code, 0);
 });
 
 // ------------------------------------------------------------------------------------------------ Auth activation (test-only variant)
@@ -510,6 +531,13 @@ test('Auth active (TEST-ONLY variant, production file unchanged): its 12 domain 
   // the production script converges Auth back to its audit actions only
   assert.equal(provision(SCRIPT, 'auth-service').code, 0);
   assertTopicRefused(await rawPublish('auth-service', 'nawara.events', 'membership.approved'), 'auth-service after convergence');
+});
+
+test('DO-47: the production script narrows Billing and Payment back to their audit actions; their domain events are refused again', async () => {
+  assert.equal(provision(SCRIPT, 'billing-service payment-service').code, 0);
+  for (const [svc, key] of [['payment-service', 'payment.succeeded'], ['payment-service', 'refund.case_completed'], ['billing-service', 'invoice.created']]) {
+    assertTopicRefused(await rawPublish(svc, 'nawara.events', key), `${svc} ${key} after convergence`);
+  }
 });
 
 test('final state: the broker\'s effective grants equal the generated production policy for every identity', () => {
