@@ -98,6 +98,18 @@ describeWithEnv(
       const r = await mgmt('GET', `/queues/${vhost()}/${AUDIT_QUEUE}`);
       return r.status === 200 && r.json.messages === 0 && r.json.messages_unacknowledged === 0 && r.json.consumers >= 1;
     };
+    /** The broker's CUMULATIVE acknowledgement count of audit-service's queue. Sampled, so it may lag, but it never counts an ack that did not happen. */
+    const auditAcks = async (): Promise<number> => Number((await mgmt('GET', `/queues/${vhost()}/${AUDIT_QUEUE}`)).json?.message_stats?.ack ?? 0);
+    /** A settled baseline: two equal readings a sampling interval apart (nothing still being acknowledged). */
+    async function settledAcks(): Promise<number> {
+      let prev = await auditAcks();
+      for (;;) {
+        await new Promise((r) => setTimeout(r, 6000));
+        const now = await auditAcks();
+        if (now === prev) return now;
+        prev = now;
+      }
+    }
     /** Auth's OWN live answer for this bearer on the Platform (`GET /auth/platform-access/:id`): the decision Billing relies on. */
     const authAllows = async (token: string) => (await call(URL_.auth, 'GET', token, `/auth/platform-access/${PLATFORM}`)).status === 200;
     /** This suite's fee intents in audit-service's dead letters, inspected without consuming: all held unacked, then requeued together. */
@@ -134,7 +146,9 @@ describeWithEnv(
     const countIntents = async () => (await intents()).length;
     async function stepUp(purpose: string): Promise<string> {
       await nextTotpStep();
-      const su = await call(URL_.auth, 'POST', ownerToken, '/auth/admin/step-up', { purpose, method: 'totp', code: totp(ownerTotp) });
+      const code = totp(ownerTotp);
+      secrets.push(code);
+      const su = await call(URL_.auth, 'POST', ownerToken, '/auth/admin/step-up', { purpose, method: 'totp', code });
       expect(su.status, JSON.stringify(su.json)).toBe(200);
       secrets.push(su.json.stepUpToken);
       return su.json.stepUpToken as string;
@@ -154,7 +168,9 @@ describeWithEnv(
       const start = await call(URL_.auth, 'POST', null, '/auth/login', { email, password: PASSWORD });
       expect(start.json?.status, JSON.stringify(start.json)).toBe('enrollment_required');
       const begin = await call(URL_.auth, 'POST', null, '/auth/admin/enroll/totp', { enrollmentToken: start.json.enrollmentToken });
-      const confirm = await call(URL_.auth, 'POST', null, '/auth/admin/enroll/totp/confirm', { enrollmentToken: start.json.enrollmentToken, factorId: begin.json.factorId, code: totp(begin.json.secret) });
+      const enrollCode = totp(begin.json.secret);
+      secrets.push(enrollCode);
+      const confirm = await call(URL_.auth, 'POST', null, '/auth/admin/enroll/totp/confirm', { enrollmentToken: start.json.enrollmentToken, factorId: begin.json.factorId, code: enrollCode });
       expect(confirm.status, JSON.stringify(confirm.json)).toBe(200);
       secrets.push(start.json.enrollmentToken, begin.json.secret, confirm.json.accessToken, ...(confirm.json.refreshToken ? [confirm.json.refreshToken] : []));
       return { token: confirm.json.accessToken as string, secret: begin.json.secret as string };
@@ -427,13 +443,15 @@ describeWithEnv(
       const path = `/topic-permissions/${vhost()}/billing-service`;
       const [grant] = (await mgmt('GET', path)).json as Array<{ exchange: string; write: string; read: string }>;
       expect(grant!.write).toContain('audit\\.fee_cap\\.set');
-      expect((await mgmt('PUT', path, { exchange: grant!.exchange, write: '^$', read: grant!.read })).status).toBeLessThan(300);
-      // RabbitMQ caches a channel's topic decisions: close Billing's connections, so it reconnects under the withdrawn grant
-      const conns = ((await mgmt('GET', '/connections')).json as Array<{ name: string; user: string }>).filter((c) => c.user === 'billing-service');
-      expect(conns.length).toBeGreaterThan(0);
-      for (const c of conns) await mgmt('DELETE', `/connections/${encodeURIComponent(c.name)}`);
       let id = '';
       try {
+        expect((await mgmt('PUT', path, { exchange: grant!.exchange, write: '^$', read: grant!.read })).status).toBeLessThan(300);
+        // RabbitMQ caches a channel's topic decisions: close Billing's connections, so it reconnects under the withdrawn grant
+        const listed = await mgmt('GET', '/connections');
+        expect(listed.status).toBe(200);
+        const conns = (listed.json as Array<{ name: string; user: string }>).filter((c) => c.user === 'billing-service');
+        expect(conns.length).toBeGreaterThan(0);
+        for (const c of conns) expect((await mgmt('DELETE', `/connections/${encodeURIComponent(c.name)}`)).status).toBeLessThan(300);
         expect((await billingCall('PUT', ownerToken, capPath, { amount: 1600 })).status).toBe(201);
         id = (await intents()).at(-1)!.id;
         // refused at least once: the row carries a failed attempt and is still unpublished
@@ -445,6 +463,8 @@ describeWithEnv(
     }, 180_000);
 
     it('in-flight crash: audit-service KILLED while holding an unacknowledged delivery (its insert blocked); the broker redelivers and it is recorded once', async () => {
+      const before = new Set((await intents()).map((i) => i.id));
+      await waitFor(async () => { const have = new Set((await stored()).map((r) => r.eventId)); return [...before].every((x) => have.has(x)); }, 60_000, 'every earlier intent recorded');
       const lock = await pools.audit!.connect();
       let id = '';
       try {
@@ -452,7 +472,9 @@ describeWithEnv(
         await lock.query('LOCK TABLE audit_record IN ACCESS EXCLUSIVE MODE');
         expect((await billingCall('PUT', ownerToken, capPath, { amount: 1700 })).status).toBe(201);
         id = (await intents()).at(-1)!.id;
-        await waitFor(async () => { const r = await mgmt('GET', `/queues/${vhost()}/${AUDIT_QUEUE}`); return r.json?.messages_unacknowledged >= 1; }, 30_000, 'Audit holds the delivery unacknowledged');
+        // Audit is blocked INSIDE its insert (an ungranted lock on audit_record): it acknowledges only after persisting, so this delivery is in
+        // flight, and every earlier intent is already recorded, so it is this one
+        await waitFor(async () => (await q('audit', `SELECT 1 FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE c.relname = 'audit_record' AND NOT l.granted`)).length > 0, 30_000, 'Audit blocked mid-insert');
         await audit.kill(); // SIGKILL: no ack, no drain
       } finally {
         await lock.query('ROLLBACK').catch(() => undefined);
@@ -470,6 +492,7 @@ describeWithEnv(
       // row's own envelope (`outboxEnvelope`, serialization pipeline v1) through the kit's bus, as billing-service. As stage21c2 does for Auth.
       const [row] = await q<{ id: string; name: string; payload: Record<string, unknown>; correlationId: string | null; eventVersion: number; occurredAt: Date; attempts: number }>('billing',
         `SELECT id, name, payload, "correlationId", "eventVersion", "occurredAt", attempts FROM outbox WHERE name = 'audit.fee_proposal.approved'`);
+      const baseline = await settledAcks(); // every earlier delivery already acknowledged
       const bus = new RabbitMqEventBus({ url: billingIdentity!.url(env.TEST_RABBITMQ_URL) });
       try {
         const envelope = outboxEnvelope(row!, 'billing-service');
@@ -478,8 +501,8 @@ describeWithEnv(
       } finally {
         await bus.close();
       }
-      // both copies CONSUMED and ACKNOWLEDGED by Audit (not merely confirmed by the broker), and neither dead-lettered
-      await waitFor(auditQueueIdle, 60_000, `audit-service consumed both duplicates\n${tails()}`);
+      // both copies CONSUMED and ACKNOWLEDGED by Audit (the cumulative ack count advanced by two: not merely confirmed by the broker), none dead-lettered
+      await waitFor(async () => (await auditAcks()) >= baseline + 2, 60_000, `audit-service acknowledged both duplicates\n${tails()}`);
       expect(await deadFeeLetters()).toEqual([]);
       expect((await stored()).filter((r) => r.eventId === row!.id).length).toBe(1);
     }, 90_000);
