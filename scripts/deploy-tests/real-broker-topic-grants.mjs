@@ -6,8 +6,9 @@
 // contracts, audit catalog and reviewed activation file; the broker's effective grants are read back with rabbitmqctl and compared with
 // it. Publishes go through the REAL service-kit bus under each service identity; every refusal is observed as the broker's own channel
 // error (ACCESS_REFUSED 403 / PRECONDITION_FAILED 406), never a client-side check, and an observer queue bound to `#` proves a refused
-// message was never routed. Two TEST-ONLY variants of the script (Auth domain events active; a Payment grant without one event) are the
-// real script with only its generated block re-rendered by the real renderer: the production activation file is never changed.
+// message was never routed. Three TEST-ONLY variants of the script (Billing and Payment domain events active, DO-47, under which the
+// publish scenarios run; Auth domain events active; a Payment grant without one event) are the real script with only its generated block
+// re-rendered by the real renderer: the production activation file is never changed, and the final state is the production policy.
 // Payloads are synthetic (`{ synthetic: true }`): no code, credential or personal data. Secrets are never printed.
 // Core V2 OD-BRK-2a: Notification is provisioned only through its real topology gate (a TEST-ONLY, root-owned, inactive latch in the run's
 // own directory, lib/test-latch.mjs), holds the ISOLATED consumer role (no `nawara.events.dlx`) and subscribes with its isolated topology.
