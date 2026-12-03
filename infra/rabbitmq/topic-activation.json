@@ -2,7 +2,7 @@
   "environment": "production",
   "domainEvents": {
     "auth-service": "inactive",
-    "billing-service": "active",
-    "payment-service": "active"
+    "billing-service": "inactive",
+    "payment-service": "inactive"
   }
 }
