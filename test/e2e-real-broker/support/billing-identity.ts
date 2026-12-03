@@ -7,7 +7,8 @@ import amqp from 'amqplib';
 /**
  * Core V2 S0-C14 WP D (item 7): the REAL `billing-service` broker identity for one test file: a disposable user created through the management
  * API with exactly `infra/rabbitmq/provision.sh`'s `producer_consumer billing.payment-events` resource permissions and the topic grant the S1d-1
- * generator computes from the repository's event contracts, audit catalog and activation file (the generated block of provision.sh). Never
+ * generator computes from the repository's event contracts, audit catalog and activation file, with ONLY Billing's own domain events activated
+ * for this isolated test broker (Core V2 DO-47: production keeps them inactive; the generated block of provision.sh is production's). Never
  * `guest`, never `.*`. A user of that name that already exists is never overwritten. Its password is random and never printed.
  */
 export const BILLING_USER = 'billing-service';
