@@ -23,7 +23,12 @@ async function billingTopicGrant(): Promise<{ write: string; read: string; write
   const contracts = Object.fromEntries(apps.filter((a) => existsSync(join(ROOT, 'apps', a, 'contracts/events.json'))).map((a) => [a, readFileSync(join(ROOT, 'apps', a, 'contracts/events.json'), 'utf8')]));
   const out = tp.generateTopicPermissions({
     apps, contracts, auditCatalog: readFileSync(join(ROOT, 'libs/audit-contract/src/catalog.ts'), 'utf8'),
-    activation: JSON.parse(readFileSync(join(ROOT, 'infra/rabbitmq/topic-activation.json'), 'utf8')),
+    // Core V2 DO-47: the production manifest keeps this producer's domain events INACTIVE (it is not deployed). Only this isolated test broker
+    // activates them, for this one identity, exactly as `auth-identity.ts` does for Auth; every other identity keeps the reviewed state.
+    activation: (() => {
+      const reviewed = JSON.parse(readFileSync(join(ROOT, 'infra/rabbitmq/topic-activation.json'), 'utf8')) as { environment: string; domainEvents: Record<string, string> };
+      return { ...reviewed, environment: 'test', domainEvents: { ...reviewed.domainEvents, [BILLING_USER]: 'active' } };
+    })(),
   });
   const g = out.identities[BILLING_USER]!;
   return { write: g.write.regex, read: g.read.regex, writeKeys: g.write.keys };

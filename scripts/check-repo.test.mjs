@@ -3810,7 +3810,9 @@ test('Core V2 S1c-3 R2a: payment-service is eligibility-only (read-only inspecti
 
   test('S1d-2 the committed provisioning grants are exactly the generated ones; the activation file is the reviewed production state', () => {
     assert.equal(check(), '');
-    assert.deepEqual(JSON.parse(base.activation), { environment: 'production', domainEvents: { 'auth-service': 'inactive', 'billing-service': 'active', 'payment-service': 'active' } });
+    // Core V2 DO-47: neither Billing nor Payment is deployed, so neither family is active in production (ADR-0057 H2); tests activate them on
+    // their own isolated broker only (test/e2e-real-broker/support/{billing,payment}-identity.ts)
+    assert.deepEqual(JSON.parse(base.activation), { environment: 'production', domainEvents: { 'auth-service': 'inactive', 'billing-service': 'inactive', 'payment-service': 'inactive' } });
     assert.match(base.provision, /^SERVICES="\$\{RABBITMQ_SERVICES:-audit-service auth-service\}"$/m, 'the default selection is unchanged');
   });
 
@@ -3833,8 +3835,12 @@ test('Core V2 S1c-3 R2a: payment-service is eligibility-only (read-only inspecti
     const c = JSON.parse(CONTRACTS['payment-service']);
     c.produces.push({ name: 'payment.disputed', version: 1, payload: {} });
     const contracts = { ...CONTRACTS, 'payment-service': JSON.stringify(c) };
-    assert.match(check({ contracts }), stale, 'a new event without a reviewed grant');
-    assert.equal(check({ contracts, provision: regenerated({ contracts }) }), '');
+    // Core V2 DO-47: an INACTIVE family's new event grants nothing, so the committed block stays exact; in an ACTIVE family it needs a reviewed grant
+    assert.equal(check({ contracts }), '', 'a new event of an inactive family changes no grant');
+    const paymentActive = JSON.stringify({ environment: 'production', domainEvents: { ...JSON.parse(base.activation).domainEvents, 'payment-service': 'active' } });
+    const activeBlock = regenerated({ activation: paymentActive });
+    assert.match(check({ contracts, activation: paymentActive, provision: activeBlock }), stale, 'a new event of an active family without a reviewed grant');
+    assert.equal(check({ contracts, activation: paymentActive, provision: regenerated({ contracts, activation: paymentActive }) }), '');
     const moved = edit(base.auditCatalog, "producer: 'file-service', category: 'business'", "producer: 'release-service', category: 'business'");
     assert.match(check({ auditCatalog: moved }), stale, 'stale audit ownership');
   });
