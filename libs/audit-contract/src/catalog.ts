@@ -96,8 +96,8 @@ export interface CatalogEntry {
   /**
    * Core V2 S2-Audit.1: the scope a version-2 event of this action may assert. Granted to the three `authorization_receipt.*` actions
    * (S2-Audit.2, Owner decision D3: Company, from Auth's own Owner–Company row) and, Company only, to the Billing and Payment facts of the
-   * approved G6-C matrix (`G6C_COMPANY_SCOPE`) and, optionally, to `financial_loss.recorded` (`CHECKOUT_LOSS_COMPANY_SCOPE`) and to the two
-   * refund safety actions (`RECEIPT_BOUND_OPTIONAL_COMPANY_SCOPE`, Core V2 DO-59, 2026-12-03); every other action asserts none.
+   * approved G6-C matrix (`G6C_COMPANY_SCOPE`) and, optionally, to `financial_loss.recorded` (`CHECKOUT_LOSS_COMPANY_SCOPE`) and to the
+   * refund safety exit (`RECEIPT_BOUND_OPTIONAL_COMPANY_SCOPE`, Core V2 DO-59, 2026-12-03); every other action asserts none.
    */
   scope?: Readonly<ScopeRule>;
   /** Core V2 S2-Audit.2: whether the action records `approvedBy` (only `authorization_receipt.consumed`, D5). */
@@ -174,9 +174,14 @@ const G6C_COMPANY_SCOPE = { company: 'required' } as const;
 const CHECKOUT_LOSS_COMPANY_SCOPE = { company: 'optional' } as const;
 /**
  * Core V2 DO-59 / DO-61 (the Owner's Financial Audit Completeness GO and scope decision, 2026-12-03): the Company, OPTIONAL, of a refund safety
- * escalation and its exit. Payment asserts it ONLY when the escalated refund attempt's receipt was consumed by Auth (`refund_attempt.receiptId`
- * set: the Company Auth bound); otherwise (for example `refund_fact_without_authorization`) the attempt's Company is only the seller Billing
- * asserted, and the event carries no Company. Never a Platform.
+ * EXIT (`refund_safety.state_exited`). Payment asserts it ONLY when the refund attempt's receipt was consumed by Auth (`refund_attempt.receiptId`
+ * set: the Company Auth bound); otherwise the attempt's Company is only the seller Billing asserted, and the event carries no Company. Never a
+ * Platform.
+ *
+ * Deliberate limitation (the Owner's PR #575 decision, Option B, 2026-12-04): `refund_safety.escalated` stays UNSCOPED, version 1. A recovery
+ * session writes it, and the D-R1E recovery guard (Payment migration 0041, `refund_recovery_outbox`) binds that record byte-exact to version 1
+ * with no Company; scoping it would make every escalation version 2 and the guard would refuse the recovery. The guard is kept unchanged; any
+ * guard enhancement (Option A) is a separately reviewed proposal.
  */
 const RECEIPT_BOUND_OPTIONAL_COMPANY_SCOPE = { company: 'optional' } as const;
 
@@ -1215,7 +1220,8 @@ const SPEC = {
   'refund_safety.escalated': {
     producer: 'payment-service', category: 'commercial', since: 1, actors: { system: ['payment_webhook', 'payment_refund_worker'] }, organization: 'optional',
     resource: ['refund_attempt'], subject: NO_SUBJECT, outcomes: OK,
-    scope: RECEIPT_BOUND_OPTIONAL_COMPANY_SCOPE, // Core V2 DO-59 (2026-12-03): only when the attempt's receipt was consumed
+    // NO scope, version 1 (the Owner's PR #575 decision, Option B, 2026-12-04): the D-R1E recovery guard (Payment 0041) binds this record
+    // byte-exact as version 1 without a Company; see RECEIPT_BOUND_OPTIONAL_COMPANY_SCOPE
     changes: {
       escalation_id: { type: 'uuid', shape: 'value', required: true },
       kind: { type: 'code', shape: 'value', required: true, values: ['dispatch_held', 'refund_fact_without_authorization', 'failed_attempt_refund_evidence',

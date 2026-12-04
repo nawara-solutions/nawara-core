@@ -159,14 +159,13 @@ export class PaymentAudit {
    */
   async recordSafetyEscalation(q: Queryable, e: { id: string; kind: string; refundAttemptId: string; factId: string | null; paymentId: string; attemptStatus: string },
     organizationId: string | null, ctx: EventContext): Promise<void> {
-    const companyId = await consumedReceiptCompany(q, e.refundAttemptId);
+    // NO Company, version 1 (the Owner's PR #575 decision, Option B, 2026-12-04): the D-R1E recovery guard (0041) binds this record byte-exact
     await this.writer.write(
       q,
       { action: 'refund_safety.escalated' satisfies SafetyEscalationAuditAction, actor: auditActor(ctx), organizationId,
         resource: { type: 'refund_attempt', id: e.refundAttemptId }, outcome: 'succeeded',
         // Core V2 G3 (DO-44): a `dispatch_stalled` escalation has no evidence fact, so `fact_id` is absent for it only
-        changes: { escalation_id: e.id, kind: e.kind, payment_id: e.paymentId, ...(e.factId ? { fact_id: e.factId } : {}), attempt_status: e.attemptStatus },
-        ...(companyId ? { companyId } : {}) } as never,
+        changes: { escalation_id: e.id, kind: e.kind, payment_id: e.paymentId, ...(e.factId ? { fact_id: e.factId } : {}), attempt_status: e.attemptStatus } } as never,
       { eventId: deterministicEventId(e.id, 'audit.refund_safety.escalated'), ...(ctx.correlationId && CORRELATION.test(ctx.correlationId) ? { correlationId: ctx.correlationId } : {}) },
     );
   }
