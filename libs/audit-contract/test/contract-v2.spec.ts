@@ -80,17 +80,24 @@ describe('audit contract version 2 (S2-Audit.1)', () => {
     'refund_attempt.authorized', 'refund_attempt.failed', 'refund_attempt.succeeded', 'refund_authorization.completed',
     'refund_attempt.discrepancy_recorded', 'refund_allocation.excess_recorded', // + Core V2 DO-64 A1, A2: after Auth consumed the attempt's receipt
     'refund_case.authorization_relayed', 'refund_case.cancelled', 'refund_case.completed', 'refund_case.opened',
+    'provider_fact.associated', // + Core V2 DO-59 (2026-12-03): the verified Owner's own Company, bound by the consumed receipt
   ];
+  // Core V2 DO-59 (the Owner's scope decision, 2026-12-03): OPTIONAL Company, asserted by Payment only when the attempt's receipt was consumed.
+  // refund_safety.escalated is deliberately NOT here (the Owner's PR #575 decision, Option B, 2026-12-04): the D-R1E recovery guard binds it to v1.
+  const RECEIPT_OPTIONAL = ['refund_safety.state_exited'];
 
   // Core V2 G6 financial-loss provenance (D-FL-1 Option D): the one OPTIONAL Company scope; `financial_loss.adjusted` stays unscoped (D-FL-3)
   const LOSS = 'financial_loss.recorded' as AuditAction;
 
   it('scope is granted ONLY to the receipts (D3), the G6-C matrix and (optional) financial_loss.recorded, Company only: a forged companyId or platformId is refused for every other action', () => {
-    expect(AUDIT_ACTIONS.filter((a) => AUDIT_CATALOG.get(a)!.scope !== undefined).sort()).toEqual([...RECEIPTS, ...G6C, LOSS].sort());
+    expect(AUDIT_ACTIONS.filter((a) => AUDIT_CATALOG.get(a)!.scope !== undefined).sort()).toEqual([...RECEIPTS, ...G6C, LOSS, ...RECEIPT_OPTIONAL].sort());
+    for (const a of RECEIPT_OPTIONAL) expect(AUDIT_CATALOG.get(a as AuditAction)!.scope, a).toEqual({ company: 'optional' });
+    // the four actions the Owner kept UNSCOPED pending an ownership-proof design (2026-12-03)
+    for (const a of ['reconciliation_case.opened', 'reconciliation_case.resolved', 'reconciliation_case.evidence_followed_up', 'financial_loss.adjusted']) expect(AUDIT_CATALOG.get(a as AuditAction)!.scope, a).toBeUndefined();
     for (const a of [...RECEIPTS, ...G6C]) expect(AUDIT_CATALOG.get(a as AuditAction)!.scope, a).toEqual({ company: 'required' });
     expect(AUDIT_CATALOG.get(LOSS)!.scope).toEqual({ company: 'optional' });
     expect(AUDIT_CATALOG.get('financial_loss.adjusted')!.scope).toBeUndefined();
-    for (const a of AUDIT_ACTIONS.filter((x) => !RECEIPTS.includes(x) && !G6C.includes(x) && x !== LOSS)) {
+    for (const a of AUDIT_ACTIONS.filter((x) => !RECEIPTS.includes(x) && !G6C.includes(x) && x !== LOSS && !RECEIPT_OPTIONAL.includes(x))) {
       expect(code(() => validateAuditEvent(envelope(a, { ...base(a), companyId: COMPANY }))), a).toBe('invalid_scope');
       expect(code(() => validateAuditEvent(envelope(a, { ...base(a), platformId: PLATFORM }))), a).toBe('invalid_scope');
     }
@@ -107,7 +114,31 @@ describe('audit contract version 2 (S2-Audit.1)', () => {
       expect(code(() => validateAuditEvent(envelope(a, { ...base(a), companyId: 'not-a-uuid' }))), a).toBe('invalid_scope');
     }
     // every unscoped action still writes its own version (1, or 2 for the receipts)
-    for (const a of AUDIT_ACTIONS.filter((x) => !G6C.includes(x) && x !== LOSS)) expect(emittedVersion(a), a).toBe(AUDIT_CATALOG.get(a)!.since);
+    for (const a of AUDIT_ACTIONS.filter((x) => !G6C.includes(x) && x !== LOSS && !RECEIPT_OPTIONAL.includes(x))) expect(emittedVersion(a), a).toBe(AUDIT_CATALOG.get(a)!.since);
+  });
+
+  it('DO-64 Option B (2026-12-04): refund_safety.escalated stays UNSCOPED at version 1 (the D-R1E recovery guard binds it); any Company or Platform is refused', () => {
+    const a = 'refund_safety.escalated' as AuditAction;
+    expect([AUDIT_CATALOG.get(a)!.scope, emittedVersion(a), AUDIT_CATALOG.get(a)!.since]).toEqual([undefined, 1, 1]);
+    const { companyId: _c, platformId: _p, ...unscoped } = base(a);
+    expect(validateAuditEvent(envelope(a, unscoped, { version: 1 })).payload.companyId).toBeUndefined();
+    expect(code(() => validateAuditEvent(envelope(a, { ...unscoped, companyId: COMPANY }, { version: 2 })))).toBe('invalid_scope');
+    expect(code(() => validateAuditEvent(envelope(a, { ...unscoped, companyId: COMPANY }, { version: 1 })))).toBe('unknown_field'); // a v1 event has no scope field at all
+    expect(code(() => validateAuditEvent(envelope(a, { ...unscoped, platformId: PLATFORM })))).toBe('invalid_scope');
+  });
+
+  it('DO-59: the refund safety EXIT is written as version 2 (since stays 1), with a receipt-bound Company or with NONE; never a Platform', () => {
+    for (const a of RECEIPT_OPTIONAL as AuditAction[]) {
+      expect([emittedVersion(a), AUDIT_CATALOG.get(a)!.since], a).toEqual([2, 1]);
+      const { companyId: _c, ...unscoped } = base(a);
+      expect(validateAuditEvent(envelope(a, { ...unscoped, companyId: COMPANY })).payload.companyId, a).toBe(COMPANY);
+      const none = validateAuditEvent(envelope(a, unscoped)); // an attempt whose receipt was never consumed: valid, unscoped
+      expect([none.schemaVersion, none.payload.companyId, none.payload.platformId], a).toEqual([2, undefined, undefined]);
+      expect(code(() => validateAuditEvent(envelope(a, { ...unscoped, platformId: PLATFORM }))), a).toBe('invalid_scope');
+      expect(code(() => validateAuditEvent(envelope(a, { ...unscoped, companyId: 'not-a-uuid' }))), a).toBe('invalid_scope');
+      const v1 = validateAuditEvent(envelope(a, unscoped, { version: 1 })); // historical version-1 events stay valid and unscoped
+      expect([v1.schemaVersion, v1.payload.companyId], a).toEqual([1, undefined]);
+    }
   });
 
   it('G6 loss provenance: financial_loss.recorded is written as version 2 (since stays 1), with a checkout-proven Company or with NONE; never a Platform', () => {

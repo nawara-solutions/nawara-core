@@ -15,7 +15,7 @@ import type { AttemptRow } from './attempt.types.js';
 import type { StartAttemptDto } from './dto/start-attempt.dto.js';
 import { PAYMENT_MESSAGES } from '../messages.js';
 import { FINAL_UNSUCCESSFUL, ISO_CURRENCY, recordQualifyingLateSuccesses } from '../payments/late-success-at-finality.js';
-import { classifyCurrencyEvidence, recordQuarantine } from '../webhooks/observation-quarantine.js';
+import { classifyCurrencyEvidence, recordQuarantine, type QuarantineObservation } from '../webhooks/observation-quarantine.js';
 import { observationActor, type CaptureMismatchReason } from '../audit/payment-audit.js';
 
 export interface StartAttemptResult {
@@ -340,6 +340,18 @@ export class AttemptService {
   }
 
   /**
+   * Core V2 DO-64 A3 (2026-12-03): one provider observation quarantined (`recordQuarantine`, unchanged) and, only when THIS call created the row, its
+   * `provider_observation.quarantined` audit intent, both in the caller's transaction (they commit or roll back together; a redelivery writes neither).
+   * Answers whether it was created. The webhook path and the status read both come here.
+   */
+  async quarantine(q: Queryable, o: QuarantineObservation): Promise<boolean> {
+    const created = await recordQuarantine(q, o);
+    if (!created) return false;
+    await this.audit.recordQuarantine(q, { id: created.id, source: o.source, currencyShape: o.currencyShape, amountShape: created.amountShape, paymentId: o.paymentId });
+    return true;
+  }
+
+  /**
    * Core V2 S4d (register PAY-05, I-6; S0 FC-1, V-2; ADR-0035 C2): records the provider's reported capture as an immutable
    * `provider_transaction_fact`, committed on its own before any commercial processing, and returns its id. The evidence reached Payment
    * only through an authenticated channel (a signature-verified webhook, or the provider's status read: `ctx` says which). Identity
@@ -354,7 +366,7 @@ export class AttemptService {
     // Core V2 S0-C12 item 16: a status read has no stored notification, so this record is its only evidence; no fact, and `applyStatus` then refuses it (FI-13)
     const shape = classifyCurrencyEvidence({ present: true, value: status.currency });
     if (shape) {
-      const created = await this.db.tx((q) => recordQuarantine(q, { provider: attempt.provider, source: 'status_check', webhookEventId: null, providerEventId: null, attemptId,
+      const created = await this.db.tx((q) => this.quarantine(q, { provider: attempt.provider, source: 'status_check', webhookEventId: null, providerEventId: null, attemptId,
         paymentId: attempt.paymentId, providerTxnId: status.providerTransactionId ?? attempt.providerTransactionId, currency: { present: true, value: status.currency },
         amount: { present: true, value: status.amount }, currencyShape: shape }));
       if (created) this.logger.error(`capture_observation_quarantined source=status_check provider=${attempt.provider} attempt=${attemptId} shape=${shape} — authenticated evidence held; no fact; needs an approved policy to act on it`);

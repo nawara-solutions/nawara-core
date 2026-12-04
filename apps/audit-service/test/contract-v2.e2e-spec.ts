@@ -479,6 +479,31 @@ describeWithEnv('S2-Audit.1 audit contract version 2 and trusted scope (real Pos
         expect(await reason(ingestion.ingest(e, verifiedAs(e))), action).toBe('invalid_scope');
       }
     });
+
+    // Core V2 DO-59 / DO-64 package 2 (the Owner's scope mapping 2026-12-03 and PR #575 decision, Option B, 2026-12-04): the final Payment mapping
+    it('DO-64: provider_fact.associated REQUIRES its Company; refund_safety.state_exited takes an OPTIONAL one; refund_safety.escalated stays version 1 and unscoped', async () => {
+      const ev = (action: string, payload: Record<string, unknown>, version: number): EventEnvelope => {
+        const id = randomUUID();
+        return { id, name: `audit.${action}`, payload,
+          headers: { eventId: id, occurredAt: '2026-12-04T10:00:00.000Z', correlationId: 'corr-do64-0002', source: 'payment-service', version } as EventEnvelope['headers'] };
+      };
+      const sample = (action: string) => { const { companyId: _c, platformId: _p, ...rest } = JSON.parse(JSON.stringify(sampleAuditPayload(action as never, 'complete'))); return rest as Record<string, unknown>; };
+      const stored = async (e: EventEnvelope) => { expect(await ingestion.ingest(e, verifiedAs(e)), e.name).toBe('persisted'); return scopeRows((await repo.findBySourceAndEventId('payment-service', e.id))!.id); };
+      const trusted = [{ basis: 'verified_producer', companyId: COMPANY, platformId: null }];
+      expect(await stored(ev('provider_fact.associated', { ...sample('provider_fact.associated'), companyId: COMPANY }, 2))).toEqual(trusted);
+      const noCo = ev('provider_fact.associated', sample('provider_fact.associated'), 2);
+      expect(await reason(ingestion.ingest(noCo, verifiedAs(noCo)))).toBe('invalid_scope');
+      expect(await stored(ev('refund_safety.state_exited', { ...sample('refund_safety.state_exited'), companyId: COMPANY }, 2))).toEqual(trusted);
+      expect(await stored(ev('refund_safety.state_exited', sample('refund_safety.state_exited'), 2))).toEqual([]); // a receipt never consumed: no Company
+      expect(await stored(ev('refund_safety.escalated', sample('refund_safety.escalated'), 1))).toEqual([]); // the original record, as recovery writes it
+      // any Company on it is refused, as version 2 or 1 (nothing stored); a bare version-2 envelope asserts nothing, so it can carry no scope either
+      for (const [version, why] of [[2, 'invalid_scope'], [1, 'unknown_field']] as const) {
+        const e = ev('refund_safety.escalated', { ...sample('refund_safety.escalated'), companyId: COMPANY }, version);
+        expect(await reason(ingestion.ingest(e, verifiedAs(e))), String(version)).toBe(why);
+        expect(await repo.findBySourceAndEventId('payment-service', e.id)).toBeUndefined();
+      }
+      expect(await stored(ev('refund_safety.escalated', sample('refund_safety.escalated'), 2))).toEqual([]);
+    });
   });
 
   // Core V2 G6 financial-loss provenance (the Owner's GO, D-FL-1 Option D): `financial_loss.recorded` carries an OPTIONAL Company, which

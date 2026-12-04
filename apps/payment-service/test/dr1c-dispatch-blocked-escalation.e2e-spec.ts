@@ -340,6 +340,11 @@ describeWithEnv('Core V2 D-R1C: the dispatch-blocked escalation — real Postgre
       await certified(() => blockedPass(x.replacement, worker2));
       expect((await blockedOf(x.replacement)).map((e) => e.blockingCause as string).sort((a, b) => a.localeCompare(b))).toEqual(['prior_may_still_pay', 'prior_registry_not_final']);
       expect(await auditsOf(x.replacement)).toHaveLength(2);
+      // Core V2 DO-64 (the Owner's PR #575 decision, Option B, 2026-12-04): even for an authorized attempt (its receipt consumed by Auth, so a
+      // Company is provable) the escalation stays UNSCOPED; only its exit (below) carries the receipt-bound Company
+      expect((await auditsOf(x.replacement)).map((a) => [a.companyId, a.platformId])).toEqual([[undefined, undefined], [undefined, undefined]]);
+      expect((await admin.query(`SELECT "eventVersion" FROM outbox WHERE name = 'audit.refund_safety.escalated' AND payload->'resource'->>'id' = $1`, [x.replacement])).rows)
+        .toEqual([{ eventVersion: 1 }, { eventVersion: 1 }]);
     });
   });
 
@@ -521,6 +526,9 @@ describeWithEnv('Core V2 D-R1C: the dispatch-blocked escalation — real Postgre
       const audits = await auditsOf(x.replacement, 'audit.refund_safety.state_exited');
       expect(audits).toHaveLength(1);
       expect(audits[0].changes).toEqual({ escalation_id: e.id, kind: 'dispatch_blocked', payment_id: x.paymentId, exited_status: 'submitted' });
+      expect([audits[0].companyId, audits[0].platformId]).toEqual([COMPANY, undefined]); // Core V2 DO-59: the receipt-bound Company
+      expect((await admin.query(`SELECT "eventVersion" FROM outbox WHERE name = 'audit.refund_safety.state_exited' AND payload->'resource'->>'id' = $1`, [x.replacement])).rows)
+        .toEqual([{ eventVersion: 2 }]);
       expect((await items('owner-jwt')).find((i) => i.id === e.id)!.detail.exit).toMatchObject({ status: 'submitted' });
       expect(await blockedOf(x.replacement)).toEqual([e]); // the escalation itself never changes
     });

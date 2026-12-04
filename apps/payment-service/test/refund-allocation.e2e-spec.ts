@@ -265,6 +265,91 @@ describeWithEnv('refund allocation and completion (Core V2 S6c) — real Postgre
   });
 
   // ─────────────────────────────────────────────────────────────────────────────────────────────── Core V2 DO-73 (U-3, U-5)
+  describe('Core V2 DO-64 A1, A2 (2026-12-03): refund_attempt.discrepancy_recorded and refund_allocation.excess_recorded, once each, in the fact\'s transaction, Company-scoped', () => {
+    const intents = async (name: string, resourceId: string) => (await admin.query(
+      `SELECT id, "eventVersion", payload FROM outbox WHERE name = $1 AND payload->'resource'->>'id' = $2`, [`audit.${name}`, resourceId])).rows;
+    const factOf = async (txn: string) => (await admin.query(`SELECT * FROM provider_transaction_fact WHERE "providerTxnId" = $1 AND kind = 'refund'`, [txn])).rows[0];
+    const breakAudit = (name: string) => admin.query(`CREATE FUNCTION pg_temp_audit_fail() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'injected' USING ERRCODE = '40001'; END $$;
+      CREATE TRIGGER zz_audit_injected BEFORE INSERT ON outbox FOR EACH ROW WHEN (NEW.name = '${name}') EXECUTE FUNCTION pg_temp_audit_fail();`);
+    const repairAudit = () => admin.query(`DROP TRIGGER zz_audit_injected ON outbox; DROP FUNCTION pg_temp_audit_fail();`);
+
+    it('A2: one intent per allocation with excess > 0: deterministic id, version 2, the receipt-bound Company, integers and identifiers only (no currency); none without excess or on a redelivery', async () => {
+      const a = await dispatched();
+      const txn = `do64-big-${a.attemptId}`;
+      await notify(a.attemptId, { txn, amount: 12000 });
+      const f = await factOf(txn);
+      expect((await allocations(a.attemptId)).map((x) => [x.amount, x.intended, x.excess])).toEqual([[12000, 9000, 3000]]);
+      const rows = await intents('refund_allocation.excess_recorded', f.id);
+      expect(rows).toHaveLength(1);
+      expect([rows[0].id, rows[0].eventVersion]).toEqual([deterministicEventId(f.id, 'audit.refund_allocation.excess_recorded'), 2]);
+      expect(rows[0].payload).toMatchObject({ action: 'refund_allocation.excess_recorded', actor: { type: 'system', id: 'payment_webhook' },
+        resource: { type: 'provider_transaction_fact', id: f.id }, companyId: COMPANY });
+      expect(rows[0].payload.changes).toEqual({ payment_id: a.paymentId, refund_attempt_id: a.attemptId, intended: 9000, excess: 3000 });
+      expect(rows[0].payload.platformId).toBeUndefined();
+      expect(JSON.stringify(rows[0].payload)).not.toMatch(/TND|do64-big/); // no currency, no provider refund id
+      await notify(a.attemptId, { txn, amount: 12000 }); // the same notification again
+      await drain();
+      expect(await intents('refund_allocation.excess_recorded', f.id)).toHaveLength(1);
+      // an exact refund allocates with excess 0: no intent
+      const b = await dispatched();
+      await notify(b.attemptId, { txn: `do64-exact-${b.attemptId}`, amount: 9000 });
+      expect((await allocations(b.attemptId)).map((x) => [x.amount, x.intended, x.excess])).toEqual([[9000, 9000, 0]]); // allocated, and the allocation is unchanged
+      expect(await intents('refund_allocation.excess_recorded', (await factOf(`do64-exact-${b.attemptId}`)).id)).toEqual([]);
+    });
+
+    it('A2 atomicity: the audit write failing rolls the allocation back; the retry records the allocation and its ONE intent together', async () => {
+      const a = await dispatched();
+      const txn = `do64-atom-${a.attemptId}`;
+      await breakAudit('audit.refund_allocation.excess_recorded');
+      try {
+        await notify(a.attemptId, { txn, amount: 12000 });
+        await drain();
+        expect(await allocations(a.attemptId)).toEqual([]); // no allocation without its audit intent
+      } finally {
+        await repairAudit();
+      }
+      await drain();
+      const f = await factOf(txn);
+      expect((await allocations(a.attemptId)).map((x) => x.excess)).toEqual([3000]);
+      expect(await intents('refund_allocation.excess_recorded', f.id)).toHaveLength(1);
+    });
+
+    it('A1: a verified refund that is not exactly the full refund moves the attempt to discrepancy once, with one intent (the state it left, the fact; Company-scoped); a repeat writes nothing', async () => {
+      const a = await dispatched();
+      const txn = `do64-part-${a.attemptId}`;
+      await notify(a.attemptId, { txn, amount: 4000 });
+      expect((await admin.query(`SELECT status FROM refund_attempt WHERE id = $1`, [a.attemptId])).rows[0].status).toBe('discrepancy');
+      const f = await factOf(txn);
+      const rows = await intents('refund_attempt.discrepancy_recorded', a.attemptId);
+      expect(rows).toHaveLength(1);
+      expect([rows[0].id, rows[0].eventVersion]).toEqual([deterministicEventId(a.attemptId, 'audit.refund_attempt.discrepancy_recorded'), 2]);
+      expect(rows[0].payload).toMatchObject({ action: 'refund_attempt.discrepancy_recorded', actor: { type: 'system', id: 'payment_webhook' },
+        resource: { type: 'refund_attempt', id: a.attemptId }, companyId: COMPANY });
+      expect(rows[0].payload.changes).toEqual({ payment_id: a.paymentId, refund_case_id: a.caseId, fact_id: f.id, from_status: 'submitted' });
+      expect(JSON.stringify(rows[0].payload)).not.toMatch(/4000|TND|do64-part/); // no amount, currency or provider refund id
+      await notify(a.attemptId, { txn, amount: 4000 });
+      await notify(a.attemptId, { txn: `do64-part2-${a.attemptId}`, amount: 2000 }); // already discrepancy: no second transition
+      await drain();
+      expect(await intents('refund_attempt.discrepancy_recorded', a.attemptId)).toHaveLength(1);
+    });
+
+    it('A1 atomicity: the audit write failing rolls the move to discrepancy back; the retry records both once', async () => {
+      const a = await dispatched();
+      await breakAudit('audit.refund_attempt.discrepancy_recorded');
+      try {
+        await notify(a.attemptId, { txn: `do64-pa-${a.attemptId}`, amount: 4000 }).catch(() => undefined);
+        expect((await admin.query(`SELECT status FROM refund_attempt WHERE id = $1`, [a.attemptId])).rows[0].status).toBe('submitted');
+        expect(await intents('refund_attempt.discrepancy_recorded', a.attemptId)).toEqual([]);
+      } finally {
+        await repairAudit();
+      }
+      await notify(a.attemptId, { txn: `do64-pa-${a.attemptId}`, amount: 4000 }); // the provider's redelivery
+      await drain();
+      expect((await admin.query(`SELECT status FROM refund_attempt WHERE id = $1`, [a.attemptId])).rows[0].status).toBe('discrepancy');
+      expect(await intents('refund_attempt.discrepancy_recorded', a.attemptId)).toHaveLength(1);
+    });
+  });
+
   describe('Core V2 DO-73: one refund_fact.allocation_blocked audit intent per newly recorded block (U-3); the allocation decision is unchanged', () => {
     const blockAudits = async (factId: string) => (await admin.query(`SELECT id, payload FROM outbox WHERE name = 'audit.refund_fact.allocation_blocked' AND payload->'resource'->>'id' = $1`, [factId])).rows;
     const factOf = async (txn: string) => (await admin.query(`SELECT * FROM provider_transaction_fact WHERE "providerTxnId" = $1 AND kind = 'refund'`, [txn])).rows[0];

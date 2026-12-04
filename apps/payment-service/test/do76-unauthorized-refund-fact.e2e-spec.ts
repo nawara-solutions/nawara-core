@@ -5,6 +5,7 @@ import request from 'supertest';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { generateServiceToken, kitMigrationsDir, runMigrations, type AuthClient, type AuthIdentity } from '@nawara/service-kit';
 import { createTestDatabase, type TestDatabase } from '@nawara/service-kit/testing';
+import { consumedReceiptCompany } from '../src/audit/payment-audit.js';
 import { RefundWorker } from '../src/refunds/refund-worker.js';
 import { TEST_PLATFORM, createTestApp, type TestApp } from './support/app.js';
 import { describeWithEnv } from './support/env.js';
@@ -103,6 +104,14 @@ describeWithEnv('DO-76 provider refund evidence on a never-authorized refund att
     expect((await blockAudits(f.id)).map((x) => x.payload.changes)).toEqual([{ payment_id: paymentId, refund_attempt_id: attemptId, reason: 'no_authorization', amount: 9000 }]);
     expect(await allocations(f.id)).toBe(0);
     expect((await attempt(attemptId)).status).toBe(status); // evidence only: an attempt not in flight never moves on refund evidence
+    // Core V2 DO-64 (the Owner's PR #575 decision, Option B, 2026-12-04): refund_safety.escalated stays UNSCOPED, version 1, on every path; here
+    // the attempt's receipt was never consumed either, so no Company could be proven anyway (and never a Platform)
+    const esc = (await admin.query(`SELECT "eventVersion", payload FROM outbox WHERE name = 'audit.refund_safety.escalated' AND payload->'resource'->>'id' = $1`, [attemptId])).rows;
+    expect(esc.length).toBeGreaterThanOrEqual(1);
+    for (const e of esc) expect([e.eventVersion, e.payload.companyId, e.payload.platformId]).toEqual([1, undefined, undefined]);
+    // and the receipt-bound Company the exit (refund_safety.state_exited) would carry is NONE for such an attempt: the seller Billing asserted is
+    // stored on it, but no consumed receipt proves it
+    expect([(await attempt(attemptId)).receiptId, await consumedReceiptCompany(admin, attemptId)]).toEqual([null, null]);
     return f.id as string;
   };
 

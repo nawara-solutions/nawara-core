@@ -1454,6 +1454,80 @@ describeWithEnv('Core V2 D-R1D: durable refund dispatch responses — real Postg
       expect(esc).toHaveLength(1);
       expect((await admin.query(`SELECT payload FROM outbox WHERE name = 'audit.refund_safety.escalated' AND payload->'changes'->>'escalation_id' = $1`, [esc[0].id])).rows)
         .toMatchObject([{ payload: { actor: { id: 'payment_refund_worker', type: 'system' }, resource: { id: y.attemptId } } }]);
+      // Core V2 DO-64 (the Owner's PR #575 decision, Option B, 2026-12-04): recovery still writes the ORIGINAL record, exactly: version 1, no Company
+      expect((await admin.query(`SELECT "eventVersion", payload FROM outbox WHERE name = 'audit.refund_safety.escalated' AND payload->'resource'->>'id' = $1`, [y.attemptId])).rows)
+        .toEqual([{ eventVersion: 1, payload: await escalatedIntent(y.attemptId, esc[0].id) }]);
+    });
+
+    /** The escalated intent the 0041 guard derives for a recovered preserved contradiction: version 1, NO Company (DO-64 Option B). */
+    const escalatedIntent = async (attemptId: string, escalationId: string, over: Row = {}) => {
+      const e = await one(`SELECT e.id, e.kind, e."paymentId", e."factId", e."attemptStatus", p."organizationId" FROM refund_safety_escalation e JOIN payment p ON p.id = e."paymentId"
+        WHERE e.id = $1 AND e."refundAttemptId" = $2`, [escalationId, attemptId]);
+      return { actor: { id: 'payment_refund_worker', type: 'system' }, action: 'refund_safety.escalated',
+        changes: { escalation_id: e.id, kind: e.kind, payment_id: e.paymentId, fact_id: e.factId, attempt_status: e.attemptStatus }, outcome: 'succeeded',
+        resource: { id: attemptId, type: 'refund_attempt' }, organizationId: e.organizationId, ...over };
+    };
+
+    it('Y22 (DO-64 Option B, 2026-12-04) recovery\'s escalated intent stays version 1 without a Company: a scoped, re-versioned or malformed one is refused and rolls back everything', async () => {
+      const y = await authorized();
+      await plan(y.paymentId, 'rejected', 'declined');
+      const sp = t.app.get(SimulationPaymentProvider);
+      const orig = sp.refund.bind(sp);
+      const race = vi.spyOn(sp, 'refund').mockImplementation(async (d) => { const r = await orig(d); if (d.refundAttemptId === y.attemptId) await outcome(y.attemptId, { outcome: 'succeeded' }); return r; });
+      try {
+        await injected('refund_dispatch_application', () => drain(y.attemptId));
+      } finally {
+        race.mockRestore();
+      }
+      const [oy] = await observationsOf(y.attemptId);
+      const [fy] = await factsOf(y.attemptId);
+      const attempt = await one(`SELECT "companyId", "receiptId" FROM refund_attempt WHERE id = $1`, [y.attemptId]);
+      expect([attempt.companyId, attempt.receiptId === null]).toEqual([COMPANY, false]); // a receipt-bound Company EXISTS, and is still never asserted here
+      const state = async () => [(await row(y.attemptId)).status, (await applicationsOf(y.attemptId)).length,
+        (await admin.query(`SELECT 1 FROM refund_safety_escalation WHERE "refundAttemptId" = $1`, [y.attemptId])).rows.length,
+        (await admin.query(`SELECT 1 FROM outbox WHERE payload->'resource'->>'id' = $1 AND name LIKE 'audit.refund_safety.%'`, [y.attemptId])).rows.length];
+      const before = await state();
+      expect(before).toEqual(['succeeded', 0, 0, 0]);
+      /** The whole preserved-contradiction decision by hand, as the recovery role, with the escalated intent shaped by `shape`. */
+      const preserved = (shape: (intent: Row) => { payload: Row; version: number }) => recTx(async (q) => {
+        await q.query(`SELECT 1 FROM payment WHERE id = $1 FOR UPDATE`, [y.paymentId]);
+        await q.query(`SELECT 1 FROM refund_attempt WHERE id = $1 FOR UPDATE`, [y.attemptId]);
+        const { rows: [e] } = await q.query(`INSERT INTO refund_safety_escalation (kind, "refundAttemptId", "factId", "paymentId", "companyId", "captureFactId", "attemptStatus", "observedFailureCode")
+          SELECT 'failure_after_refund_evidence', a.id, $2, a."paymentId", a."companyId", a."captureFactId", a.status, 'declined' FROM refund_attempt a WHERE a.id = $1 RETURNING id`, [y.attemptId, fy.id]);
+        const org = (await one(`SELECT "organizationId" FROM payment WHERE id = $1`, [y.paymentId])).organizationId;
+        const exact = { actor: { id: 'payment_refund_worker', type: 'system' }, action: 'refund_safety.escalated',
+          changes: { escalation_id: e.id, kind: 'failure_after_refund_evidence', payment_id: y.paymentId, fact_id: fy.id, attempt_status: 'succeeded' }, outcome: 'succeeded',
+          resource: { id: y.attemptId, type: 'refund_attempt' }, organizationId: org };
+        const { payload, version } = shape(exact);
+        await outboxInsert(q, 'audit.refund_safety.escalated', payload, version);
+        await q.query(`INSERT INTO refund_dispatch_application ("observationId", "refundAttemptId", effect, "attemptStatusBefore", "attemptStatusAfter", "appliedBy", "appliedAt")
+          VALUES ($1, $2, 'preserved_contradiction', 'succeeded', 'succeeded', 'recovery', now())`, [oy.id, y.attemptId]);
+      });
+      const refusals: [string, (i: Row) => { payload: Row; version: number }][] = [
+        ['the receipt-bound Company at version 2 (what a scoped escalation would write)', (i) => ({ payload: { ...i, companyId: attempt.companyId }, version: 2 })],
+        ['version 2 without a Company', (i) => ({ payload: i, version: 2 })],
+        ['a Company at version 1', (i) => ({ payload: { ...i, companyId: attempt.companyId }, version: 1 })],
+        ['a foreign Company', (i) => ({ payload: { ...i, companyId: COMPANY2 }, version: 2 })],
+        ['a Platform', (i) => ({ payload: { ...i, platformId: COMPANY2 }, version: 1 })],
+        ['a malformed change (another kind)', (i) => ({ payload: { ...i, changes: { ...(i.changes as Row), kind: 'dispatch_held' } }, version: 1 })],
+        ['an extra change key', (i) => ({ payload: { ...i, changes: { ...(i.changes as Row), amount: 9000 } }, version: 1 })],
+        ['another actor', (i) => ({ payload: { ...i, actor: { id: 'payment_webhook', type: 'system' } }, version: 1 })],
+        ['an unexpected outcome', (i) => ({ payload: { ...i, outcome: 'failed' }, version: 1 })],
+      ];
+      for (const [name, shape] of refusals) {
+        expect(await preserved(shape), name).toMatchObject({ code: '42501', constraint: 'refund_recovery_outbox' });
+        expect(await state(), name).toEqual(before); // refused: the escalation, the application and every intent rolled back; no event added
+      }
+      expect(await preserved((i) => ({ payload: i, version: 1 }))).toEqual({ code: 'accepted' }); // POSITIVE CONTROL: the original record commits
+      const after = await state();
+      expect(after).toEqual(['succeeded', 1, 1, 1]); // the attempt's financial state unchanged; one application, one escalation, one intent
+      const [esc] = (await admin.query(`SELECT id FROM refund_safety_escalation WHERE "refundAttemptId" = $1`, [y.attemptId])).rows;
+      expect((await admin.query(`SELECT "eventVersion", payload FROM outbox WHERE name = 'audit.refund_safety.escalated' AND payload->'resource'->>'id' = $1`, [y.attemptId])).rows)
+        .toEqual([{ eventVersion: 1, payload: await escalatedIntent(y.attemptId, esc.id) }]);
+      // retry and no-op: a further recovery pass and a repeated decision add nothing
+      await recoveryWindow(1, () => recovery.recoverOnce());
+      expect(await preserved((i) => ({ payload: i, version: 1 }))).toMatchObject({ code: expect.stringMatching(/^(42501|23505|23514)$/) });
+      expect(await state()).toEqual(after);
     });
   });
 });

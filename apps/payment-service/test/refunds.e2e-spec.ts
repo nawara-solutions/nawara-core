@@ -413,7 +413,9 @@ describeWithEnv('refund attempts (Core V2 S6b) — real PostgreSQL', ['TEST_DATA
       await sim(`refunds/${b.refundAttemptId}/outcomes`, { commandId: cmd(), outcome: 'succeeded' }).expect(201); // contradicts the stored fact
       expect((await attemptRow(b.refundAttemptId)).status).toBe('discrepancy');
       expect((await admin.query(`SELECT amount::int FROM provider_transaction_fact_conflict WHERE "refundAttemptId" = $1`, [b.refundAttemptId])).rows).toEqual([{ amount: 9000 }]);
-      expect((await audits(b.refundAttemptId)).map((x) => x.action)).toEqual(['refund_attempt.authorized']);
+      // Core V2 DO-64 A1: the move to discrepancy is recorded ONCE (identifiers and the state it left; no amount); the contradiction adds none
+      expect((await audits(b.refundAttemptId)).map((x) => x.action)).toEqual(['refund_attempt.authorized', 'refund_attempt.discrepancy_recorded']);
+      expect((await audits(b.refundAttemptId))[1].changes).toMatchObject({ payment_id: payment.id, from_status: 'submitted' });
       // a success after a verified full success contradicted by a smaller amount: the attempt keeps its success, the contradiction is kept
       const { payment: p2 } = await captured();
       const { body: b2 } = await authorized(p2.id);

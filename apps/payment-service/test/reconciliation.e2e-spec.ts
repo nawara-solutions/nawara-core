@@ -263,7 +263,9 @@ describeWithEnv('payment reconciliation (Core V2 S6h-P) — real PostgreSQL', ['
       const r2 = auth.issue(assocBinding(fact, 'payment', p.id), OWNER);
       expect((await associate(fact.id, { targetType: 'payment', targetId: p.id, receiptSecret: r2.secret })).body.code).toBe('fact_already_associated'); // never twice
       expect(await one(`SELECT "paymentId", "attemptId" FROM provider_transaction_fact WHERE id = $1`, [fact.id])).toEqual({ paymentId: null, attemptId: null }); // unchanged
-      const audit = (await admin.query(`SELECT payload FROM outbox WHERE name = 'audit.provider_fact.associated' AND payload->'resource'->>'id' = $1`, [fact.id])).rows;
+      const audit = (await admin.query(`SELECT "eventVersion", payload FROM outbox WHERE name = 'audit.provider_fact.associated' AND payload->'resource'->>'id' = $1`, [fact.id])).rows;
+      // Core V2 DO-59 (2026-12-03): the verified Owner's own Company (the association row's), version 2, never a Platform
+      expect(audit.map((x) => [x.eventVersion, x.payload.companyId, x.payload.platformId])).toEqual([[2, COMPANY, undefined]]);
       expect(audit.map((x) => [x.payload.actor, x.payload.changes])).toEqual([[{ type: 'user', id: OWNER, userKind: 'owner' }, { target_type: 'payment', target_id: p.id, payment_id: p.id, association_id: res.body.associationId }]]);
       const bal = (await ownerGet(`/payments/${p.id}/balance`).expect(200)).body;
       expect(bal.currencies).toEqual([{ currency: 'TND', captured: 9000, refundedNet: 0, chargebackNet: 0, netRetained: 9000 }]);

@@ -69,6 +69,17 @@ export function receiptBoundCompany(a: { id: string; companyId: string; receiptI
   return a.companyId;
 }
 
+/**
+ * Core V2 DO-59 (the Owner's scope decision, 2026-12-03): the OPTIONAL Company of a refund safety record: the attempt's Company only when Auth
+ * consumed its receipt (`receiptId` set, immutable once set), read in the record's own transaction; otherwise null (no Company is asserted).
+ */
+export async function consumedReceiptCompany(q: Queryable, refundAttemptId: string): Promise<string | null> {
+  const { rows } = await q.query<{ id: string; companyId: string; receiptId: string | null }>(
+    `SELECT id, "companyId", "receiptId" FROM refund_attempt WHERE id = $1`, [refundAttemptId]);
+  const a = rows[0];
+  return a && a.receiptId ? receiptBoundCompany(a) : null;
+}
+
 @Injectable()
 export class PaymentAudit {
   private readonly writer: AuditEventWriter<Queryable>;
@@ -148,6 +159,7 @@ export class PaymentAudit {
    */
   async recordSafetyEscalation(q: Queryable, e: { id: string; kind: string; refundAttemptId: string; factId: string | null; paymentId: string; attemptStatus: string },
     organizationId: string | null, ctx: EventContext): Promise<void> {
+    // NO Company, version 1 (the Owner's PR #575 decision, Option B, 2026-12-04): the D-R1E recovery guard (0041) binds this record byte-exact
     await this.writer.write(
       q,
       { action: 'refund_safety.escalated' satisfies SafetyEscalationAuditAction, actor: auditActor(ctx), organizationId,
@@ -161,12 +173,60 @@ export class PaymentAudit {
   /** Core V2 G3 (DO-44; the Owner's G3 rule 1): the exit of a stalled-dispatch escalation (and, Core V2 D-R1C, of a dispatch-blocked one), once per exit row, in its transaction. */
   async recordSafetyExit(q: Queryable, e: { escalationId: string; refundAttemptId: string; paymentId: string; kind: string; exitedStatus: string },
     organizationId: string | null, ctx: EventContext): Promise<void> {
+    const companyId = await consumedReceiptCompany(q, e.refundAttemptId);
     await this.writer.write(
       q,
       { action: 'refund_safety.state_exited' satisfies SafetyEscalationAuditAction, actor: auditActor(ctx), organizationId,
         resource: { type: 'refund_attempt', id: e.refundAttemptId }, outcome: 'succeeded',
-        changes: { escalation_id: e.escalationId, kind: e.kind, payment_id: e.paymentId, exited_status: e.exitedStatus } } as never,
+        changes: { escalation_id: e.escalationId, kind: e.kind, payment_id: e.paymentId, exited_status: e.exitedStatus },
+        ...(companyId ? { companyId } : {}) } as never,
       { eventId: deterministicEventId(e.escalationId, 'audit.refund_safety.state_exited'), ...(ctx.correlationId && CORRELATION.test(ctx.correlationId) ? { correlationId: ctx.correlationId } : {}) },
+    );
+  }
+
+  /**
+   * Core V2 DO-64 A1 (2026-12-03): a refund attempt moved to `discrepancy`, once (only an in-flight or failed attempt moves there), in the evidence
+   * decision's transaction. Identifiers and the state it left only; the Company Auth's consumed receipt bound (refused without one).
+   */
+  async recordDiscrepancy(q: Queryable, attempt: { id: string; paymentId: string; refundCaseId: string; companyId: string; receiptId: string | null },
+    factId: string, fromStatus: string, organizationId: string | null, ctx: EventContext): Promise<void> {
+    const companyId = receiptBoundCompany(attempt);
+    await this.writer.write(
+      q,
+      { action: 'refund_attempt.discrepancy_recorded', actor: auditActor(ctx), organizationId, resource: { type: 'refund_attempt', id: attempt.id }, outcome: 'succeeded',
+        changes: { payment_id: attempt.paymentId, refund_case_id: attempt.refundCaseId, fact_id: factId, from_status: fromStatus }, companyId } as never,
+      { eventId: deterministicEventId(attempt.id, 'audit.refund_attempt.discrepancy_recorded'), ...(ctx.correlationId && CORRELATION.test(ctx.correlationId) ? { correlationId: ctx.correlationId } : {}) },
+    );
+  }
+
+  /**
+   * Core V2 DO-64 A2 (2026-12-03): a verified refund fact allocated with money beyond the approved refund, once per fact (one allocation per fact,
+   * ever), in the allocation's transaction. Integers and identifiers only (never the currency); the authorized attempt's receipt-bound Company.
+   */
+  async recordExcess(q: Queryable, a: { factId: string; paymentId: string; refundAttemptId: string; intended: number; excess: number },
+    organizationId: string | null, ctx: EventContext): Promise<void> {
+    const { rows } = await q.query<{ id: string; companyId: string; receiptId: string | null }>(`SELECT id, "companyId", "receiptId" FROM refund_attempt WHERE id = $1`, [a.refundAttemptId]);
+    const companyId = receiptBoundCompany(rows[0] ?? { id: a.refundAttemptId, companyId: '', receiptId: null });
+    await this.writer.write(
+      q,
+      { action: 'refund_allocation.excess_recorded', actor: auditActor(ctx), organizationId, resource: { type: 'provider_transaction_fact', id: a.factId }, outcome: 'succeeded',
+        changes: { payment_id: a.paymentId, refund_attempt_id: a.refundAttemptId, intended: a.intended, excess: a.excess }, companyId } as never,
+      { eventId: deterministicEventId(a.factId, 'audit.refund_allocation.excess_recorded'), ...(ctx.correlationId && CORRELATION.test(ctx.correlationId) ? { correlationId: ctx.correlationId } : {}) },
+    );
+  }
+
+  /**
+   * Core V2 DO-64 A3 (2026-12-03): an authenticated provider observation held in quarantine, once per NEW quarantine row, in its transaction. A
+   * security record of the defect SHAPES only: never the stored currency or amount evidence, the provider reference, event id or digest. The
+   * provider's observation is recorded by Payment (actor by source, as `provider_fact_conflict.recorded`); no Organization, no scope.
+   */
+  async recordQuarantine(q: Queryable, o: { id: string; source: 'webhook' | 'status_check'; currencyShape: string; amountShape: string; paymentId: string | null }): Promise<void> {
+    await this.writer.write(
+      q,
+      { action: 'provider_observation.quarantined', actor: { type: 'system', id: o.source === 'webhook' ? 'payment_webhook' : 'payment_status_read' }, organizationId: null,
+        resource: { type: 'provider_observation_quarantine', id: o.id }, outcome: 'succeeded',
+        changes: { source: o.source, classification: 'invalid_currency', currency_shape: o.currencyShape, amount_shape: o.amountShape, ...(o.paymentId ? { payment_id: o.paymentId } : {}) } } as never,
+      { eventId: deterministicEventId(o.id, 'audit.provider_observation.quarantined') },
     );
   }
 
@@ -249,13 +309,15 @@ export class PaymentAudit {
     );
   }
 
-  async recordAssociation(q: Queryable, a: { id: string; factId: string; targetType: string; paymentId: string; refundAuthorizationId: string | null },
+  async recordAssociation(q: Queryable, a: { id: string; factId: string; targetType: string; paymentId: string; refundAuthorizationId: string | null; companyId: string },
     organizationId: string | null, ctx: EventContext): Promise<void> {
     // the destination's id (the payment, or the refund authorization) as `target_id`: a change key never names an authorization
     const changes: Record<string, unknown> = { target_type: a.targetType, target_id: a.refundAuthorizationId ?? a.paymentId, payment_id: a.paymentId, association_id: a.id };
     await this.writer.write(
       q,
-      { action: 'provider_fact.associated' satisfies ReconciliationAuditAction, actor: auditActor(ctx), organizationId, resource: { type: 'provider_transaction_fact', id: a.factId }, outcome: 'succeeded', changes } as never,
+      // Core V2 DO-59 (2026-12-03): the association row's own Company: the verified Owner's, bound by the consumed provider_fact_associate receipt
+      { action: 'provider_fact.associated' satisfies ReconciliationAuditAction, actor: auditActor(ctx), organizationId, resource: { type: 'provider_transaction_fact', id: a.factId }, outcome: 'succeeded', changes,
+        companyId: a.companyId } as never,
       { eventId: deterministicEventId(a.id, 'audit.provider_fact.associated'), ...(ctx.correlationId && CORRELATION.test(ctx.correlationId) ? { correlationId: ctx.correlationId } : {}) },
     );
   }

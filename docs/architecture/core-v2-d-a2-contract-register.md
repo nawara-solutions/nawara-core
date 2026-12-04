@@ -1945,6 +1945,31 @@ with no Company. The financial facts, amounts, cases and reads are unchanged.
 - *Evidence.* `libs/audit-contract/test/contract-v2.spec.ts`; Billing `test/recovery.e2e-spec.ts` (the `Core V2 G6` block); audit-service
   `test/contract-v2.e2e-spec.ts` and `test/scoped-query.e2e-spec.ts`.
 
+**DO-64 package 2: Payment financial exception actions and Company scope (dated note, 2026-12-04; the Owner's Financial Audit Completeness GO
+and scope decision, 2026-12-03, and PR #575 decision, Option B, 2026-12-04; DEVELOPMENT AND SIMULATION ONLY; non-retroactive: the notes above
+are unchanged; DO-59, DO-60, DO-61, DO-68 and F7 stay OPEN).** Payment emits the three catalog actions of package 1 and two of the approved
+Company scopes. Every Company comes from a durable Payment row bound by a receipt Auth consumed; none is taken from a caller. No financial fact,
+state, dispatch, allocation, hold or read changes; no migration.
+
+| Action | Version | Company asserted |
+|---|---|---|
+| `refund_attempt.discrepancy_recorded` (A1), `refund_allocation.excess_recorded` (A2) | 2 | required: the attempt's Company, only once its receipt was consumed (`receiptId` set, as on every attempt from `authorized` on); otherwise Payment refuses and the transaction rolls back |
+| `provider_observation.quarantined` (A3) | 1 | none (no owner is proven; no Organization) |
+| `provider_fact.associated` | 2 | required: the association row's Company, bound by the consumed `provider_fact_associate` receipt |
+| `refund_safety.state_exited` | 2 | optional: the attempt's Company only when its receipt was consumed; otherwise none |
+| `refund_safety.escalated` | 1 | **none: deliberate limitation** (below) |
+
+- *Limitation (Option B).* `refund_safety.escalated` stays unscoped at version 1 on every path, recovery and non-recovery. A D-R1E recovery
+  session writes it, and the recovery guard (Payment migration 0041, `refund_recovery_outbox`) binds that record byte-exact to version 1 with
+  no Company; scoping the action would make every escalation version 2 and the guard would refuse the recovery. The guard is unchanged. Any
+  guard enhancement that would let it carry a receipt-bound Company (Option A) is a separately reviewed proposal, not part of this package.
+  Until then no Company-scoped read or legal hold covers a refund escalation.
+- *Still unscoped (the Owner's decision, 2026-12-03).* `reconciliation_case.opened`, `.resolved`, `.evidence_followed_up` and
+  `financial_loss.adjusted`. The Billing recovery scopes (`recovery_obligation.*`, `recovery_restriction.*`) are package 3.
+- *Evidence.* `libs/audit-contract/test/contract-v2.spec.ts`; audit-service `test/contract-v2.e2e-spec.ts` (the `DO-64` case); Payment
+  `test/dr1d-durable-dispatch-responses.e2e-spec.ts` (Y15-Y16, Y22), `dr1a`, `dr1c`, `do76`, `refunds`, `refund-allocation`, `reconciliation`,
+  `wrong-amount-captures`, `dr3` and `rlsc1` e2e suites.
+
 **Cross-references (dated note, 2026-11-12, recorded with FDR-01 v1 and FDR-09 v1; non-retroactive: the findings above are unchanged and no
 finding is duplicated).** These findings restate or extend limits already recorded elsewhere; each is one finding under one identifier.
 

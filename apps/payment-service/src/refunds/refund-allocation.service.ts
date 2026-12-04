@@ -133,6 +133,10 @@ export class RefundAllocationService {
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
         [fact.id, z!.id, z!.paymentId, z!.refundAttemptId, amount, z!.currency, intended, excess],
       );
+      // Core V2 DO-64 A2 (2026-12-03): money returned beyond the approved refund, audited once with its allocation (one allocation per fact, ever)
+      if (excess > 0) {
+        await this.audit.recordExcess(q, { factId: fact.id, paymentId: z!.paymentId, refundAttemptId: z!.refundAttemptId, intended, excess }, payment.organizationId, ctx);
+      }
       let completed = false;
       if (intended > 0) {
         const { rows: after } = await q.query<RefundAuthorizationRow>(
