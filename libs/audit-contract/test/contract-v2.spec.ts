@@ -78,6 +78,7 @@ describe('audit contract version 2 (S2-Audit.1)', () => {
     'fee_cap.set', 'fee_delegation.granted', 'fee_delegation.revoked', 'fee_proposal.approved', 'fee_proposal.created', 'fee_proposal.rejected', 'fee_proposal.withdrawn',
     'fraud_hold.expired', 'fraud_hold.placed', 'fraud_hold.released',
     'refund_attempt.authorized', 'refund_attempt.failed', 'refund_attempt.succeeded', 'refund_authorization.completed',
+    'refund_attempt.discrepancy_recorded', 'refund_allocation.excess_recorded', // + Core V2 DO-64 A1, A2: after Auth consumed the attempt's receipt
     'refund_case.authorization_relayed', 'refund_case.cancelled', 'refund_case.completed', 'refund_case.opened',
   ];
 

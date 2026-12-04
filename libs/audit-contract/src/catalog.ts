@@ -700,6 +700,17 @@ const SPEC = {
     },
     purpose: "A verified full final lost chargeback of an assisted purchase: the Organization owes the base amount only; the beneficiary keeps the entitlement; new assistance is restricted (T3).",
   },
+  // Core V2 DO-64 A4: a lost chargeback of an assisted purchase sent to review instead of opening an obligation (`recovery_review`, append-only, keyed by
+  // the dispute), once, in the decision's transaction. Version 1, no scope (the review row holds no Company). No amount.
+  'recovery_review.recorded': {
+    producer: 'billing-service', category: 'commercial', since: 1, actors: { system: ['recovery_worker'] }, organization: 'required',
+    resource: ['recovery_review'], subject: NO_SUBJECT, outcomes: OK,
+    changes: {
+      assistance_request_id: { type: 'uuid', shape: 'value', required: true },
+      reason: { type: 'code', shape: 'value', required: true, values: ['partial_chargeback', 'refund_completed', 'repeated_loss', 'chargeback_exceeds_capture'] },
+    },
+    purpose: 'A verified lost chargeback of an assisted purchase opened no recovery obligation and no restriction: it is kept for review, with no commercial effect.',
+  },
   'recovery_payment.recorded': {
     producer: 'billing-service', category: 'commercial', since: 1, actors: { system: ['payment_event_consumer', 'payment_reconciler'] }, organization: 'required',
     resource: ['recovery_obligation'], subject: NO_SUBJECT, outcomes: OK,
@@ -1042,6 +1053,21 @@ const SPEC = {
     scope: G6C_COMPANY_SCOPE,
     purpose: 'The provider definitively refused or failed an authorized refund (a further attempt needs a new authorization).',
   },
+  // Core V2 DO-64 A1 (the Owner's Financial Audit Completeness GO, 2026-12-03): a refund attempt moved to `discrepancy` (verified refund evidence that
+  // is not exactly this full refund), once per transition, in the evidence decision's transaction (`RefundEvidenceService.decideUnexactOrFailed`). An
+  // attempt reaches it only after Auth consumed its receipt, so its Company is the receipt's (G6-C). Identifiers and codes only: never an amount.
+  'refund_attempt.discrepancy_recorded': {
+    producer: 'payment-service', category: 'commercial', since: 1, actors: { system: ['payment_webhook', 'payment_refund_worker'] }, organization: 'optional',
+    resource: ['refund_attempt'], subject: NO_SUBJECT, outcomes: OK,
+    changes: {
+      payment_id: { type: 'uuid', shape: 'value', required: true },
+      refund_case_id: { type: 'uuid', shape: 'value', required: true },
+      fact_id: { type: 'uuid', shape: 'value', required: true },
+      from_status: { type: 'code', shape: 'value', required: true, values: ['dispatching', 'submitted', 'unknown', 'failed'] },
+    },
+    scope: G6C_COMPANY_SCOPE,
+    purpose: 'Verified refund evidence for an authorized refund attempt is not exactly its full refund: the attempt is a discrepancy kept for reconciliation, with no further commercial effect.',
+  },
   // Core V2 S6c (register EVT-02; S0 FC-2, FC-3; the Owner's R6C-7, R6C-11): the cumulative verified allocation of a refund authorization reached
   // its approved full amount; `refund.case_completed` is published with it. Version 1, no trusted scope, no `approvedBy`.
   // Core V2 S6e-D (register PAY-09 to PAY-11, EVT-03; the Owner's R6E-8): Payment disputes. Version 1, no trusted scope. A provider observation is
@@ -1138,6 +1164,37 @@ const SPEC = {
       amount: { type: 'integer', shape: 'value', required: true, min: 1, max: 9007199254740991 },
     },
     purpose: 'A verified provider refund fact can never be allocated to its refund authorization: it is kept unchanged and unallocated for reconciliation, with no commercial effect.',
+  },
+  // Core V2 DO-64 A2: a verified refund fact allocated with money beyond the approved refund (`excess > 0`), once per fact (one allocation per fact,
+  // ever), in the allocation's transaction. An allocation exists only for an authorized attempt, so its Company is the receipt's (G6-C). Integers and
+  // identifiers only: never the currency (the provider's own text), a provider reference or the notification. The attempt names its one refund
+  // authorization (a key containing `authorization` is refused by the contract's sensitive-field screen).
+  'refund_allocation.excess_recorded': {
+    producer: 'payment-service', category: 'commercial', since: 1, actors: { system: ['payment_webhook', 'payment_refund_worker'] }, organization: 'optional',
+    resource: ['provider_transaction_fact'], subject: NO_SUBJECT, outcomes: OK,
+    changes: {
+      payment_id: { type: 'uuid', shape: 'value', required: true },
+      refund_attempt_id: { type: 'uuid', shape: 'value', required: true },
+      intended: { type: 'integer', shape: 'value', required: true, min: 0, max: 9007199254740991 },
+      excess: { type: 'integer', shape: 'value', required: true, min: 1, max: 9007199254740991 },
+    },
+    scope: G6C_COMPANY_SCOPE,
+    purpose: 'A verified provider refund returned money beyond the approved refund: the excess is recorded once, unchanged, for reconciliation, with no commercial effect.',
+  },
+  // Core V2 DO-64 A3: an authenticated provider observation Payment could not store as a fact (an invalid currency) was quarantined, once per new
+  // quarantine row, in its caller's transaction. A security record: the shapes of the defects only, NEVER the stored currency or amount evidence, the
+  // provider reference, the provider event id or the evidence digest. No Organization and no scope (the observation proves no owner).
+  'provider_observation.quarantined': {
+    producer: 'payment-service', category: 'security', since: 1, actors: { system: ['payment_webhook', 'payment_status_read'] }, organization: 'none',
+    resource: ['provider_observation_quarantine'], subject: NO_SUBJECT, outcomes: OK,
+    changes: {
+      source: { type: 'code', shape: 'value', required: true, values: ['webhook', 'status_check'] },
+      classification: { type: 'code', shape: 'value', required: true, values: ['invalid_currency'] },
+      currency_shape: { type: 'code', shape: 'value', required: true, values: ['missing', 'null', 'non_string', 'empty', 'overlength', 'unstorable'] },
+      amount_shape: { type: 'code', shape: 'value', required: true, values: ['present', 'missing', 'invalid'] },
+      payment_id: { type: 'uuid', shape: 'value', required: false },
+    },
+    purpose: 'An authenticated provider observation was held in quarantine instead of becoming a money fact: a request for investigation, with no commercial effect.',
   },
   // Core V2 DO-76 S1 (the Owner's D-76-1, D-76-4): a refund safety escalation for the Owner's review, once per escalation row, in its transaction. Version 1,
   // no trusted scope. `dispatch_held`: an authorized refund attempt NOT sent because refund evidence of its capture already exists; `refund_fact_without_authorization`:
