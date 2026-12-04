@@ -84,6 +84,9 @@ describeWithEnv('Core V2 D-R3: a failed attempt\'s refund fact is allocated only
     await admin.query(`UPDATE refund_attempt SET "workAfter" = NULL WHERE "workAfter" IS NOT NULL AND status NOT IN ('authorization_expired', 'authorization_refused', 'succeeded', 'discrepancy')`);
     await admin.query(`UPDATE refund_fact_allocation_lease SET "workAfter" = NULL`);
   };
+  // Core V2 DO-64 A1 (2026-12-03): the move failed -> discrepancy and its ONE intent, Company-scoped, through the D-R3 / RLSC-1 paths
+  const discrepancyIntents = async (attemptId: string) => (await admin.query(
+      `SELECT "eventVersion", payload FROM outbox WHERE name = 'audit.refund_attempt.discrepancy_recorded' AND payload->'resource'->>'id' = $1`, [attemptId])).rows;
   const drain = async () => {
     await reset();
     return worker.drainOnce();
@@ -375,6 +378,7 @@ describeWithEnv('Core V2 D-R3: a failed attempt\'s refund fact is allocated only
         await deliver(s.first, s.txn).expect(500);
         await drain();
         expect(await status(s.first)).toBe('failed');
+        expect(await discrepancyIntents(s.first)).toEqual([]); // the failed decision wrote no intent
         expect(await allocationsOf(s.p)).toEqual([]);
         expect(await pendingItems('owner-jwt', s.p)).toHaveLength(1);
       } finally {
@@ -383,6 +387,8 @@ describeWithEnv('Core V2 D-R3: a failed attempt\'s refund fact is allocated only
       }
       await drain();
       expect(await status(s.first)).toBe('discrepancy');
+      const recovered = await discrepancyIntents(s.first); // D-R3: the worker's recovery made the decision
+      expect(recovered.map((r) => [r.eventVersion, r.payload.companyId, r.payload.actor.id, r.payload.changes.from_status])).toEqual([[2, COMPANY, 'payment_refund_worker', 'failed']]);
       expect(await escalationOf((await factsOf(s.txn))[0]!.id)).toBeUndefined();
       expect(await allocationsOf(s.p)).toMatchObject([{ refundAttemptId: s.first, intended: 9000, excess: 0 }]);
       expect(await pendingItems('owner-jwt', s.p)).toEqual([]);
@@ -427,6 +433,7 @@ describeWithEnv('Core V2 D-R3: a failed attempt\'s refund fact is allocated only
       const s = await scenario('none');
       await deliver(s.first, s.txn).expect(200);
       expect(await status(s.first)).toBe('discrepancy');
+      expect((await discrepancyIntents(s.first)).map((r) => [r.payload.companyId, r.payload.actor.id, r.payload.changes.from_status])).toEqual([[COMPANY, 'payment_webhook', 'failed']]);
       expect(await allocationsOf(s.p)).toHaveLength(1);
       expect(await pendingItems('owner-jwt', s.p)).toEqual([]);
     });
