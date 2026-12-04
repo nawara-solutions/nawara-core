@@ -340,6 +340,8 @@ describeWithEnv('Core V2 D-R1C: the dispatch-blocked escalation — real Postgre
       await certified(() => blockedPass(x.replacement, worker2));
       expect((await blockedOf(x.replacement)).map((e) => e.blockingCause as string).sort((a, b) => a.localeCompare(b))).toEqual(['prior_may_still_pay', 'prior_registry_not_final']);
       expect(await auditsOf(x.replacement)).toHaveLength(2);
+      // Core V2 DO-59 (2026-12-03): an authorized attempt (its receipt consumed by Auth): each escalation carries that receipt-bound Company
+      expect((await auditsOf(x.replacement)).map((a) => [a.companyId, a.platformId])).toEqual([[COMPANY, undefined], [COMPANY, undefined]]);
     });
   });
 
@@ -521,6 +523,7 @@ describeWithEnv('Core V2 D-R1C: the dispatch-blocked escalation — real Postgre
       const audits = await auditsOf(x.replacement, 'audit.refund_safety.state_exited');
       expect(audits).toHaveLength(1);
       expect(audits[0].changes).toEqual({ escalation_id: e.id, kind: 'dispatch_blocked', payment_id: x.paymentId, exited_status: 'submitted' });
+      expect([audits[0].companyId, audits[0].platformId]).toEqual([COMPANY, undefined]); // Core V2 DO-59: the receipt-bound Company
       expect((await items('owner-jwt')).find((i) => i.id === e.id)!.detail.exit).toMatchObject({ status: 'submitted' });
       expect(await blockedOf(x.replacement)).toEqual([e]); // the escalation itself never changes
     });

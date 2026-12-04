@@ -11,7 +11,7 @@ import { DisputeIngestionService } from '../disputes/dispute-ingestion.service.j
 import { isDisputeNotificationType, parseDisputeNotice } from '../disputes/dispute.types.js';
 import { WEBHOOK_RETRY_MAX_ATTEMPTS, type WebhookEventRow } from './webhook-event.types.js';
 import { CORE_V2_LIVE_MODE } from '../payments/payment.types.js';
-import { QUARANTINE_OUTCOME, classifyCurrencyEvidence, recordQuarantine, type CurrencyEvidenceShape, type RawEvidence } from './observation-quarantine.js';
+import { QUARANTINE_OUTCOME, classifyCurrencyEvidence, type CurrencyEvidenceShape, type RawEvidence } from './observation-quarantine.js';
 
 export interface WebhookResult {
   /** The HTTP status the controller should answer with. */
@@ -162,7 +162,7 @@ export class WebhookService {
     try {
       const attempt = await this.findAttemptByReference(provider.id, parsed.reference).catch(() => null); // an unreadable reference is evidence too, not a transient failure
       const write = async (q: Queryable): Promise<boolean> => {
-        const created = await recordQuarantine(q, { provider: provider.id, source: 'webhook', webhookEventId: eventId, providerEventId: parsed.providerEventId,
+        const created = await this.attempts.quarantine(q, { provider: provider.id, source: 'webhook', webhookEventId: eventId, providerEventId: parsed.providerEventId,
           attemptId: attempt?.id ?? null, paymentId: attempt?.paymentId ?? null, providerTxnId: parsed.providerTransactionId, currency, currencyShape: shape,
           amount: parsed.rawAmount ?? { present: parsed.amount !== undefined, value: parsed.amount } });
         await this.markState(eventId, 'conflict', QUARANTINE_OUTCOME, attempt?.id, q);

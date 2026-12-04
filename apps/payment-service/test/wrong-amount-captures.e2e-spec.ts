@@ -922,6 +922,50 @@ describeWithEnv('wrong-amount captures (Core V2 S0-C12) — real PostgreSQL', ['
       expect(await one(`SELECT status FROM payment_attempt WHERE id = $1`, [a.id])).toEqual(attemptBefore);
     });
 
+    // Core V2 DO-64 A3 (2026-12-03): the quarantine's security audit intent
+    const quarantineIntents = async (quarantineId: string) => (await admin.query(
+      `SELECT id, "eventVersion", payload FROM outbox WHERE name = 'audit.provider_observation.quarantined' AND payload->'resource'->>'id' = $1`, [quarantineId])).rows;
+
+    it.each(SHAPES)('DO-64 A3, %s: one provider_observation.quarantined intent per NEW quarantine row: the defect shapes only, never the evidence; a redelivery writes none', async (_label, currencyPart, shape) => {
+      const { p, a } = await cancelledAfterFailure();
+      const n = note(a.id, currencyPart);
+      expect((await n.send()).status).toBe(200);
+      const [q] = await quarantined(n.eventId);
+      const rows = await quarantineIntents(q.id);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].eventVersion).toBe(1);
+      expect(rows[0].payload).toMatchObject({ action: 'provider_observation.quarantined', actor: { type: 'system', id: 'payment_webhook' },
+        organizationId: null, resource: { type: 'provider_observation_quarantine', id: q.id } });
+      expect(rows[0].payload.changes).toEqual({ source: 'webhook', classification: 'invalid_currency', currency_shape: shape, amount_shape: q.amountShape, payment_id: p.id });
+      expect(rows[0].payload.companyId).toBeUndefined();
+      // never the stored evidence, the provider event id, the provider reference or the digest
+      const text = JSON.stringify(rows[0].payload);
+      for (const secret of [n.eventId, q.evidenceDigest, `ptx_${a.id}`]) expect(text.includes(secret), secret).toBe(false);
+      if (typeof currencyPart.currency === 'string' && currencyPart.currency.length > 0) expect(text.includes(currencyPart.currency)).toBe(false);
+      expect((await n.send()).status).toBe(200); // the provider's redelivery: the same quarantine row, no second intent
+      expect(await quarantined(n.eventId)).toHaveLength(1);
+      expect(await quarantineIntents(q.id)).toHaveLength(1);
+    });
+
+    it('DO-64 A3: the status read path (AttemptService.quarantine, as recordCaptureFact calls it) records its intent as payment_status_read, in the same transaction', async () => {
+      const { p, a } = await cancelledAfterFailure();
+      const svc = t.app.get(AttemptService);
+      const db = t.app.get(DbService);
+      const obs = { provider: 'test', source: 'status_check' as const, webhookEventId: null, providerEventId: null, attemptId: a.id, paymentId: p.id, providerTxnId: `ptx_${a.id}`,
+        currency: { present: true, value: 840 }, amount: { present: true, value: 9000 }, currencyShape: 'non_string' as const };
+      expect(await db.tx((q) => svc.quarantine(q, obs))).toBe(true);
+      expect(await db.tx((q) => svc.quarantine(q, obs))).toBe(false); // the same read again: no row, no intent
+      const [row] = (await admin.query(`SELECT id FROM provider_observation_quarantine WHERE "attemptId" = $1 AND source = 'status_check'`, [a.id])).rows;
+      const rows = await quarantineIntents(row.id);
+      expect(rows).toHaveLength(1);
+      expect(rows[0].payload).toMatchObject({ actor: { type: 'system', id: 'payment_status_read' }, changes: { source: 'status_check', currency_shape: 'non_string' } });
+      // atomicity: the quarantine's transaction rolled back leaves neither the row nor its intent
+      const { p: p2, a: a2 } = await cancelledAfterFailure();
+      await db.tx(async (q) => { await svc.quarantine(q, { ...obs, attemptId: a2.id, paymentId: p2.id, providerTxnId: `ptx_${a2.id}` }); throw new Error('rolled back'); }).catch(() => undefined);
+      expect((await admin.query(`SELECT 1 FROM provider_observation_quarantine WHERE "attemptId" = $1`, [a2.id])).rows).toEqual([]);
+      expect((await admin.query(`SELECT 1 FROM outbox WHERE name = 'audit.provider_observation.quarantined' AND payload->'changes'->>'payment_id' = $1`, [p2.id])).rows).toEqual([]);
+    });
+
     it('storable values are facts as before: a valid code and an unrecognized one (O-1); neither is quarantined', async () => {
       for (const currency of ['EUR', 'XY1', 'ABCDEFGHIJKLMNOP']) {
         const { p, a } = await cancelledAfterFailure();

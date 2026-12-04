@@ -179,6 +179,8 @@ export class RefundEvidenceService {
       return { attempt: a, failedAttemptEvidenceId: kept };
     }
     if (a.status === 'failed') await q.query('RELEASE SAVEPOINT rlsc1_failed_to_discrepancy');
+    // Core V2 DO-64 A1 (2026-12-03): the move to `discrepancy` (only from in flight or failed, so once) and its audit intent commit together
+    await this.audit.recordDiscrepancy(q, rows[0]!, factId, a.status, await this.attempts.organizationOf(q, a.paymentId), ctx);
     this.log.warn(`refund_attempt_discrepancy refundAttempt=${a.id} payment=${a.paymentId} fact=${factId} from=${a.status} — verified refund evidence that is not exactly this full refund; kept for reconciliation (S6h)`);
     return { attempt: rows[0]!, failedAttemptEvidenceId: null };
   }

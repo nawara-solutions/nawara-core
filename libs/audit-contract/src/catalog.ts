@@ -96,8 +96,8 @@ export interface CatalogEntry {
   /**
    * Core V2 S2-Audit.1: the scope a version-2 event of this action may assert. Granted to the three `authorization_receipt.*` actions
    * (S2-Audit.2, Owner decision D3: Company, from Auth's own Owner–Company row) and, Company only, to the Billing and Payment facts of the
-   * approved G6-C matrix (`G6C_COMPANY_SCOPE`) and, optionally, to `financial_loss.recorded` (`CHECKOUT_LOSS_COMPANY_SCOPE`); every other
-   * action asserts none.
+   * approved G6-C matrix (`G6C_COMPANY_SCOPE`) and, optionally, to `financial_loss.recorded` (`CHECKOUT_LOSS_COMPANY_SCOPE`) and to the two
+   * refund safety actions (`RECEIPT_BOUND_OPTIONAL_COMPANY_SCOPE`, Core V2 DO-59, 2026-12-03); every other action asserts none.
    */
   scope?: Readonly<ScopeRule>;
   /** Core V2 S2-Audit.2: whether the action records `approvedBy` (only `authorization_receipt.consumed`, D5). */
@@ -172,6 +172,13 @@ const G6C_COMPANY_SCOPE = { company: 'required' } as const;
  * kinds apart: the proof is Billing's (`apps/billing-service/src/reconciliation/loss-scope.ts`).
  */
 const CHECKOUT_LOSS_COMPANY_SCOPE = { company: 'optional' } as const;
+/**
+ * Core V2 DO-59 / DO-61 (the Owner's Financial Audit Completeness GO and scope decision, 2026-12-03): the Company, OPTIONAL, of a refund safety
+ * escalation and its exit. Payment asserts it ONLY when the escalated refund attempt's receipt was consumed by Auth (`refund_attempt.receiptId`
+ * set: the Company Auth bound); otherwise (for example `refund_fact_without_authorization`) the attempt's Company is only the seller Billing
+ * asserted, and the event carries no Company. Never a Platform.
+ */
+const RECEIPT_BOUND_OPTIONAL_COMPANY_SCOPE = { company: 'optional' } as const;
 
 
 const SPEC = {
@@ -1126,6 +1133,7 @@ const SPEC = {
   'provider_fact.associated': {
     producer: 'payment-service', category: 'commercial', since: 1, actors: { user: ['owner'] }, organization: 'optional',
     resource: ['provider_transaction_fact'], subject: NO_SUBJECT, outcomes: OK,
+    scope: G6C_COMPANY_SCOPE, // Core V2 DO-59 (2026-12-03): the verified Owner's own Company, bound by the consumed provider_fact_associate receipt
     changes: {
       target_type: { type: 'code', shape: 'value', required: true, values: ['payment', 'refund_authorization'] },
       target_id: { type: 'uuid', shape: 'value', required: true },
@@ -1207,6 +1215,7 @@ const SPEC = {
   'refund_safety.escalated': {
     producer: 'payment-service', category: 'commercial', since: 1, actors: { system: ['payment_webhook', 'payment_refund_worker'] }, organization: 'optional',
     resource: ['refund_attempt'], subject: NO_SUBJECT, outcomes: OK,
+    scope: RECEIPT_BOUND_OPTIONAL_COMPANY_SCOPE, // Core V2 DO-59 (2026-12-03): only when the attempt's receipt was consumed
     changes: {
       escalation_id: { type: 'uuid', shape: 'value', required: true },
       kind: { type: 'code', shape: 'value', required: true, values: ['dispatch_held', 'refund_fact_without_authorization', 'failed_attempt_refund_evidence',
@@ -1227,6 +1236,7 @@ const SPEC = {
   'refund_safety.state_exited': {
     producer: 'payment-service', category: 'commercial', since: 1, actors: { system: ['payment_refund_worker'] }, organization: 'optional',
     resource: ['refund_attempt'], subject: NO_SUBJECT, outcomes: OK,
+    scope: RECEIPT_BOUND_OPTIONAL_COMPANY_SCOPE, // Core V2 DO-59 (2026-12-03): only when the attempt's receipt was consumed
     changes: {
       escalation_id: { type: 'uuid', shape: 'value', required: true },
       kind: { type: 'code', shape: 'value', required: true, values: ['dispatch_stalled', 'dispatch_blocked'] }, // Core V2 D-R1C: dispatch_blocked once not `authorized`

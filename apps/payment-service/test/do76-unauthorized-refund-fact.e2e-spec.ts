@@ -103,6 +103,11 @@ describeWithEnv('DO-76 provider refund evidence on a never-authorized refund att
     expect((await blockAudits(f.id)).map((x) => x.payload.changes)).toEqual([{ payment_id: paymentId, refund_attempt_id: attemptId, reason: 'no_authorization', amount: 9000 }]);
     expect(await allocations(f.id)).toBe(0);
     expect((await attempt(attemptId)).status).toBe(status); // evidence only: an attempt not in flight never moves on refund evidence
+    // Core V2 DO-59 (the Owner's scope decision, 2026-12-03): the attempt's receipt was NEVER consumed, so its Company is only the seller Billing
+    // asserted: the refund_safety.escalated intent is version 2 with NO Company (and never a Platform)
+    const esc = (await admin.query(`SELECT "eventVersion", payload FROM outbox WHERE name = 'audit.refund_safety.escalated' AND payload->'resource'->>'id' = $1`, [attemptId])).rows;
+    expect(esc.length).toBeGreaterThanOrEqual(1);
+    for (const e of esc) expect([e.eventVersion, e.payload.companyId, e.payload.platformId]).toEqual([2, undefined, undefined]);
     return f.id as string;
   };
 

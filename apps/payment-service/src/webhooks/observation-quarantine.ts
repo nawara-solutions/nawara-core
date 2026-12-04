@@ -47,16 +47,16 @@ export interface QuarantineObservation {
 
 /**
  * One durable record, in the caller's transaction, whatever the redeliveries: a notification is keyed by its stored event, a status read by its attempt and
- * exact evidence. It writes no fact and nothing financial. Answers whether this call created it (only that is worth an alert).
+ * exact evidence. It writes no fact and nothing financial. Answers the row this call CREATED (only that is worth an alert and an audit intent), or null.
  */
-export async function recordQuarantine(q: Queryable, o: QuarantineObservation): Promise<boolean> {
+export async function recordQuarantine(q: Queryable, o: QuarantineObservation): Promise<{ id: string; amountShape: string } | null> {
   const currency = fragment(o.currency);
   const amount = fragment(o.amount);
   const digest = createHash('sha256').update(JSON.stringify([textOrNull(o.providerTxnId), amount?.toString('base64') ?? null, currency?.toString('base64') ?? null])).digest('hex');
   const { rows } = await q.query(
     `INSERT INTO provider_observation_quarantine (provider, source, "webhookEventId", "providerEventId", "attemptId", "paymentId", "providerTxnId", classification,
        "currencyShape", "currencyEvidence", "amountShape", "amountEvidence", "evidenceDigest")
-     VALUES ($1, $2, $3, $4, $5, $6, $7, 'invalid_currency', $8, $9, $10, $11, $12) ON CONFLICT DO NOTHING RETURNING id`,
+     VALUES ($1, $2, $3, $4, $5, $6, $7, 'invalid_currency', $8, $9, $10, $11, $12) ON CONFLICT DO NOTHING RETURNING id, "amountShape"`,
     [o.provider, o.source, o.webhookEventId, o.providerEventId, o.attemptId, o.paymentId, textOrNull(o.providerTxnId), o.currencyShape, currency, classifyAmountEvidence(o.amount), amount, digest]);
-  return rows.length > 0;
+  return (rows[0] as { id: string; amountShape: string } | undefined) ?? null;
 }
