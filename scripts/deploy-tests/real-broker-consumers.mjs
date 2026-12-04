@@ -6,7 +6,8 @@
 // (`rbcons-<pid>-pg`, a loopback port Docker assigns), removed at the end by the exact names and ids this run created; nothing else is
 // touched, and a pre-existing resource of any of those names makes the run refuse to start. The broker runs a TEST-ONLY variant of the
 // script: the real script with only its generated block re-rendered by the real renderer for Auth's domain events ACTIVE (the
-// precondition of Notification's first activation); the production activation file is never changed. Every identity is provisioned,
+// precondition of Notification's first activation) and, since DO-47, Billing's and Payment's (the certified financial flow); the production
+// activation file is never changed. Every identity is provisioned,
 // and its effective grants are read back from the broker and compared with the generator's output and the script's role permissions.
 // The consumers themselves (the real built processes, under their own identities) are exercised by the vitest certification
 // `test/e2e-real-broker/certification/s1e5-integrated-provenance.cert-spec.ts`, which this driver runs with the broker and database it
@@ -26,8 +27,10 @@ const APPS = readdirSync(join(root, 'apps'));
 const CONTRACTS = Object.fromEntries(APPS.filter((a) => existsSync(join(root, 'apps', a, 'contracts/events.json'))).map((a) => [a, readFileSync(join(root, 'apps', a, 'contracts/events.json'), 'utf8')]));
 const CATALOG = readFileSync(join(root, 'libs/audit-contract/src/catalog.ts'), 'utf8');
 const ACTIVATION = JSON.parse(readFileSync(join(root, ACTIVATION_FILE), 'utf8'));
-// the TEST-ONLY activation profile: Auth's domain events active, nothing else changed (the file on disk is never written)
-const TEST_ACTIVATION = { ...ACTIVATION, domainEvents: { ...ACTIVATION.domainEvents, 'auth-service': 'active' } };
+// the TEST-ONLY activation profile: Auth's domain events active, nothing else changed (the file on disk is never written). Core V2 DO-47 (#569):
+// production keeps Billing and Payment domain events INACTIVE (neither is deployed); this isolated broker activates them too, because the
+// certification drives a real Payment whose `payment.*` events Billing consumes.
+const TEST_ACTIVATION = { ...ACTIVATION, domainEvents: { ...ACTIVATION.domainEvents, 'auth-service': 'active', 'billing-service': 'active', 'payment-service': 'active' } };
 const GEN = generateTopicPermissions({ contracts: CONTRACTS, auditCatalog: CATALOG, apps: APPS, activation: TEST_ACTIVATION }).identities;
 const IDENTITIES = Object.keys(GEN).sort();
 const CONSUMER_QUEUES = { 'audit-service': 'audit-service.audit', 'billing-service': 'billing.payment-events', 'notification-service': 'notification.events' };
@@ -131,6 +134,9 @@ test('S1e-5 broker: every identity holds EXACTLY its generated topic grant (Auth
   // Auth's domain events are in its grant ONLY under the test activation profile
   assert.ok(GEN['auth-service'].write.keys.includes('member.contact_verification_requested'));
   assert.equal(ACTIVATION.domainEvents['auth-service'], 'inactive', 'the production activation file is unchanged');
+  // Core V2 DO-47: Payment's and Billing's domain events are in their grants ONLY under the test profile; production keeps them inactive
+  assert.ok(GEN['payment-service'].write.keys.includes('payment.succeeded') && GEN['billing-service'].write.keys.includes('invoice.created'));
+  for (const svc of ['billing-service', 'payment-service']) assert.equal(ACTIVATION.domainEvents[svc], 'inactive', `${svc}: the production activation file is unchanged`);
 });
 
 test('S1e-5 consumers: the integrated certification of Billing, Audit and Notification passes on this broker and database', () => {

@@ -11,7 +11,7 @@ import { RabbitMqEventBus, bodyMac, generateServiceToken, kitMigrationsDir, repl
 import { BrokerProxy, createTestDatabase, type TestDatabase } from '@nawara/service-kit/testing';
 import { TEST_PLATFORM, billingPolicy, paymentPolicy, startReferenceStub, type ReferenceStub } from '../support/admission.js';
 import { describeWithEnv } from '../support/env.js';
-import { startFakeAuthServer, type FakeAuthServer } from '../support/fake-auth.js';
+import { startFakeAuthServer, type FakeAuthServer, type FakeMembership } from '../support/fake-auth.js';
 import { spawnService, waitFor, type LiveService } from '../support/process.js';
 
 /**
@@ -69,6 +69,10 @@ describeWithEnv('S1e-5 integrated consumer provenance certification (provisioned
   const allText: string[] = [];
   let refStub: ReferenceStub;
   let fakeAuth: FakeAuthServer;
+  // Core V2 DO-28 (#512): Payment lets the named payer of an `organization_subscription` start an attempt only while Auth's live `/auth/me` shows
+  // exactly one ACTIVE administrator membership in that Organization, on its authoritative Platform. The stand-in answers from this list at request
+  // time; `requested()` adds the genuine membership for each Organization it creates (TEST_PLATFORM, as the reference stub answers).
+  const payerMemberships: FakeMembership[] = [];
   let proxy: BrokerProxy;
   const dbs: Record<'billing' | 'payment' | 'audit' | 'notification', TestDatabase> = {} as never;
   const pools: Record<string, pg.Pool> = {};
@@ -168,7 +172,7 @@ describeWithEnv('S1e-5 integrated consumer provenance certification (provisioned
     await ch.bindQueue(tapQueue, EXCHANGE, '#');
     await ch.consume(tapQueue, (m) => void (m && tapped.set(String(m.properties.messageId), m as unknown as GetMessage)), { noAck: true });
     refStub = await startReferenceStub();
-    fakeAuth = await startFakeAuthServer({ [PAYER_TOKEN]: { id: PAYER_ID, isActive: true } });
+    fakeAuth = await startFakeAuthServer({ [PAYER_TOKEN]: { id: PAYER_ID, isActive: true, memberships: payerMemberships } });
     proxy = new BrokerProxy({ host, port: 5672 });
     await proxy.start();
     for (const k of ['billing', 'payment', 'audit', 'notification'] as const) {
@@ -257,9 +261,10 @@ describeWithEnv('S1e-5 integrated consumer provenance certification (provisioned
     };
     let seq = 0;
     /** A recurring (subscription) invoice of a fresh organization, its payment request dispatched to the real Payment. */
-    const requested = async () => {
+    const requested = async (membership: Omit<FakeMembership, 'id' | 'organization' | 'platform'> | null = { status: 'active', isOrganizationAdmin: true }) => {
       seq += 1;
       const org = randomUUID();
+      if (membership) payerMemberships.push({ id: randomUUID(), organization: { id: org }, platform: { id: TEST_PLATFORM }, ...membership });
       // Core V2 S3a / S3b: an Organization subscription product declares its target and Platform (the direct activation rule is retired)
       const product = await producer('POST', '/billing/products', { seller: { type: 'organization', id: org }, code: `s1e5-${seq}`, name: `S1e-5 ${seq}`,
         subscriptionTarget: 'organization', platformId: TEST_PLATFORM });
@@ -457,6 +462,17 @@ describeWithEnv('S1e-5 integrated consumer provenance certification (provisioned
       }
       await waitFor(async () => (await status(r.requestId)) === 'paid', 60_000, 'settled after recovery');
       expect((await receipts(r.requestId)).map((x) => x.outcome)).toEqual(['applied']);
+    }, 120_000);
+
+    it('DO-28: a payer without an ACTIVE administrator membership of the paying Organization is refused, and no attempt exists', async () => {
+      const attempts = async (paymentId: string) => (await q<{ n: number }>('payment', `SELECT count(*)::int AS n FROM payment_attempt WHERE "paymentId" = $1`, [paymentId]))[0]!.n;
+      for (const membership of [null, { status: 'active' as const, isOrganizationAdmin: false }, { status: 'pending' as const, isOrganizationAdmin: true }, { status: 'revoked' as const, isOrganizationAdmin: true }]) {
+        const r = await requested(membership);
+        const s = await payer(`/payment/payments/${r.paymentId}/attempts`, { providerOptions: { scenario: 'success' } });
+        expect([s.status, s.json?.code], JSON.stringify(membership)).toEqual([403, 'operation_not_permitted']);
+        expect(await attempts(r.paymentId), JSON.stringify(membership)).toBe(0);
+        expect(await status(r.requestId)).toBe('requested');
+      }
     }, 120_000);
   });
 
