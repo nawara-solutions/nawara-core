@@ -213,7 +213,7 @@ describeWithEnv(
     let auditEnv: NodeJS.ProcessEnv = {};
     let paymentEnv: NodeJS.ProcessEnv = {};
     /** audit-service, its duplicate and refusal outcomes kept whole (complete lines, never the lossy diagnostic tail); restartable for D3 and D4. */
-    const startAudit = () => { svc.audit = spawnService('audit', DIR.audit, auditEnv, { watch: /audit_event_duplicate eventId=|audit_event_refused reason=/ }); };
+    const startAudit = () => { svc.audit = spawnService('audit', DIR.audit, auditEnv, { watch: /audit_event_duplicate eventId=|audit_event_refused reason=|audit_event_persisted eventId=/ }); };
     /** Every complete matching line any audit-service process of this suite logged (a restart starts a new process, its lines are added). */
     const auditLines: string[] = [];
     const auditWatched = () => [...auditLines, ...(svc.audit?.watched() ?? [])];
@@ -524,20 +524,26 @@ describeWithEnv(
       const lossIntents = () => n('billing', `SELECT count(*) AS n FROM outbox WHERE name IN ('audit.recovery_obligation.written_off', 'audit.financial_loss.recorded')
         AND (payload->'resource'->>'id' = $1 OR payload->'changes'->>'evidence_id' = $1)`, [ob.id]);
       // D10 (LABELLED TEST-ONLY FIXTURE, this disposable database only): a deferred trigger refuses the loss at COMMIT
-      await q('billing', `CREATE FUNCTION do68_d10_refuse() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RAISE EXCEPTION 'DO-68 D10: injected failure at COMMIT'; END$$`);
+      // the trigger counts its firing in a SEQUENCE (nextval survives the rollback), so the failure is proven to be THIS one, at COMMIT
+      await q('billing', `CREATE SEQUENCE do68_d10_fired`);
+      await q('billing', `CREATE FUNCTION do68_d10_refuse() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN
+        IF NEW."obligationId" = '${ob.id}'::uuid THEN PERFORM nextval('do68_d10_fired'); RAISE EXCEPTION 'DO-68 D10: injected failure at COMMIT'; END IF; RETURN NULL; END$$`);
       try {
         await q('billing', `CREATE CONSTRAINT TRIGGER do68_d10 AFTER INSERT ON financial_loss DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION do68_d10_refuse()`);
         const r1 = await receipt(owners.a, 'billing.recovery.write_off', writeOffBinding(ob, o.org, amount));
         const failed = await writeOff(ob.id, r1.secret);
         expect(failed.status, JSON.stringify(failed.json)).toBeGreaterThanOrEqual(500);
+        expect(await one('billing', `SELECT last_value::int AS n, is_called FROM do68_d10_fired`), 'D10: the deferred trigger fired at COMMIT, once').toEqual({ n: 1, is_called: true });
         expect(await n('billing', `SELECT count(*) AS n FROM financial_loss WHERE "obligationId" = $1`, [ob.id]), 'D10: no loss').toBe(0);
         expect(await lossIntents(), 'D10: no intent').toBe(0);
       } finally {
         await q('billing', `DROP TRIGGER IF EXISTS do68_d10 ON financial_loss`);
         await q('billing', `DROP FUNCTION IF EXISTS do68_d10_refuse()`);
+        await q('billing', `DROP SEQUENCE IF EXISTS do68_d10_fired`);
       }
       // D3: audit-service blocked INSIDE its insert, then KILLED (no ack); the broker redelivers to the restarted process
       await everythingStored();
+      const lockedAt = (await one('billing', `SELECT now() AS t`))!.t as Date;
       const lock = await pools.audit!.connect();
       try {
         await lock.query('BEGIN');
@@ -548,7 +554,18 @@ describeWithEnv(
         expect((await one('auth', `SELECT status, "consumedBy" FROM authorization_receipt WHERE id = $1`, [r2.receiptId]))).toEqual({ status: 'consumed', consumedBy: 'billing-service' });
         await waitFor(async () => (await intentOf('billing', 'recovery_obligation.written_off', ob.id))[0]?.publishedAt != null, 60_000, `the write-off intent published\n${tails()}`);
         await waitFor(async () => (await q('audit', `SELECT 1 FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE c.relname = 'audit_record' AND NOT l.granted`)).length > 0, 30_000, 'Audit blocked mid-insert');
+        // EVERY audit delivery published since the lock (the write-off's among them) is held by audit-service, unacknowledged, none still ready:
+        // the broker's own view, so the process killed next holds THIS delivery (blocked in its insert or queued behind it in its prefetch)
+        const since = async () => (await n('billing', `SELECT count(*) AS n FROM outbox WHERE name LIKE 'audit.%' AND "publishedAt" >= $1`, [lockedAt]))
+          + (await n('payment', `SELECT count(*) AS n FROM outbox WHERE name LIKE 'audit.%' AND "publishedAt" >= $1`, [lockedAt]));
+        await waitFor(async () => { const qq = (await mgmt(`/queues/${vhost()}/${AUDIT_QUEUE}`)).json; const k = await since(); return k >= 1 && qq?.messages_ready === 0 && qq?.messages_unacknowledged === k; },
+          30_000, 'every delivery since the lock held unacknowledged by audit-service');
         await restartAudit('kill');
+        // a crash takes the process's database sessions with it: its sessions still queued on the lock are ended (their transactions roll back)
+        // BEFORE the lock is released, so nothing the killed process started can commit afterwards
+        await q('audit', `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND pid <> $1 AND wait_event_type = 'Lock'`,
+          [(await lock.query('SELECT pg_backend_pid() AS p')).rows[0].p]);
+        await waitFor(async () => (await q('audit', `SELECT 1 FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE c.relname = 'audit_record' AND NOT l.granted`)).length === 0, 30_000, 'the killed sessions gone');
       } finally {
         await lock.query('ROLLBACK').catch(() => undefined);
         lock.release();
@@ -556,6 +573,8 @@ describeWithEnv(
       expect(await stored('recovery_obligation.written_off', ob.id), 'nothing stored by the killed process').toEqual([]);
       await startAuditAgain();
       const wo = await deliveredOnce('billing', 'recovery_obligation.written_off', ob.id, 1);
+      // persisted by the RESTARTED process: the broker redelivered the killed process's unacknowledged delivery (event-specific)
+      expect(svc.audit!.watched().some((l) => l.includes(`audit_event_persisted eventId=${wo.eventId} `)), 'D3: stored by the restarted audit-service').toBe(true);
       expect(wo).toMatchObject({ resourceType: 'recovery_obligation', actorType: 'user', actorId: owners.a.id, userKind: 'owner', organizationId: o.org });
       unscoped(wo); // D-FL-3: no Company, although Auth consumed the Owner's receipt (F7 gated)
       expect(await timeline(owners.a, 'recovery_obligation.written_off', ob.id), 'not on any Company timeline').toEqual([]);
@@ -647,12 +666,22 @@ describeWithEnv(
         const conns = ((await mgmt('/connections')).json as Array<{ name: string; user: string }>).filter((c) => c.user === 'payment-service');
         expect(conns.length).toBeGreaterThan(0);
         for (const c of conns) expect((await mgmt(`/connections/${encodeURIComponent(c.name)}`, 'DELETE')).status).toBeLessThan(300);
+        // Payment reconnects under the withdrawn grant BEFORE the capture is reported: the publish then fails on a LIVE connection
+        const gone = new Set(conns.map((c) => c.name));
+        const live = async () => ((await mgmt('/connections')).json as Array<{ name: string; user: string }>).filter((c) => c.user === 'payment-service' && !gone.has(c.name)).map((c) => c.name);
+        await waitFor(async () => (await live()).length > 0, 60_000, `Payment reconnected\n${tails()}`);
+        const reconnected = await live();
         expect(await signed({ eventId: `do68res_${randomUUID()}`, type: 'payment.succeeded', reference: p.attemptId, providerTransactionId: txn, amount: BASE - 30, currency: 'TND' })).toBeLessThan(500);
         await waitFor(async () => !!(await one('payment', `SELECT id FROM provider_transaction_fact WHERE "providerTxnId" = $1`, [txn])), 30_000, `the capture fact\n${tails()}`);
         factId = (await one('payment', `SELECT id::text AS id FROM provider_transaction_fact WHERE "providerTxnId" = $1`, [txn]))!.id;
         // D1: refused at least once; the row carries the failed attempt and is still unpublished
         await waitFor(async () => { const [r] = await intentOf('payment', 'payment_capture_mismatch.recorded', factId); return !!r && r.attempts >= 1 && r.publishedAt === null; }, 60_000,
           `the relay's publish refused\n${tails()}`);
+        // event-specific: THIS intent failed again and again while Payment's connection stayed up (the same broker connection throughout), so its
+        // failures are the broker's refusals of the publish (a 403 closes the channel, never the connection), not a lost connection
+        await waitFor(async () => ((await intentOf('payment', 'payment_capture_mismatch.recorded', factId))[0]?.attempts ?? 0) >= 2, 60_000, `refused twice\n${tails()}`);
+        expect((await live()).filter((c) => reconnected.includes(c)), 'the same connection stayed up across the refusals').toEqual(reconnected);
+        expect((await intentOf('payment', 'payment_capture_mismatch.recorded', factId))[0]!.publishedAt).toBeNull();
         // D5: the producer dies with the intent committed and unpublished
         await svc.payment!.kill();
       } finally {
