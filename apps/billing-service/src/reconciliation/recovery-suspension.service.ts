@@ -29,6 +29,20 @@ export const revocationRef = (suspensionId: string): string => {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-${(8 | (parseInt(h[16]!, 16) & 3)).toString(16)}${h.slice(17, 20)}-${h.slice(20, 32)}`;
 };
 
+/**
+ * Core V2 DO-64 package 3 (the Owner's decision, Option A, 2026-12-06): the trusted Company of a suspension or revocation record is the one
+ * Auth's CONSUMPTION of the dedicated receipt answered (Auth consumes only for the active Owner of exactly that Company), and it must equal the
+ * Company the receipt was bound to (the obligation's). An absent or different answer proves nothing: refused before anything is written
+ * (503 `recovery_authorization_unresolved`, as any unprovable consumption), so no record and no audit intent exist without that proof.
+ */
+export function provenCompany(binding: FraudHoldBinding, consumption: ReceiptConsumption): string {
+  const answered = consumption.companyId;
+  if (!answered || !UUID.test(answered) || answered !== binding.companyId.toLowerCase()) {
+    throw billingError(503, 'recovery_authorization_unresolved', BILLING_MESSAGES.recoveryAuthorizationUnresolved);
+  }
+  return answered;
+}
+
 interface ObligationRow { id: string; organizationId: string; companyId: string; platformId: string; disputeId: string; status: string }
 interface EventRow {
   id: string; suspensionId: string; kind: 'suspended' | 'revoked'; obligationId: string; organizationId: string; companyId: string; disputeId: string; refundCaseId: string;
@@ -98,6 +112,7 @@ export class RecoverySuspensionService {
     const binding: FraudHoldBinding = { operation: 'recovery_restriction_suspend', audience: 'billing-service', companyId: o.companyId, suspensionId, obligationId: o.id,
       organizationId: o.organizationId, disputeId: o.disputeId, refundCaseId: e.refundCaseId, reasonCode: SUSPEND_REASON };
     const consumption = await this.consume(binding, input.receiptSecret, suspensionId, owner);
+    const companyId = provenCompany(binding, consumption);
     try {
       await this.db.tx(async (q) => {
         await q.query(`INSERT INTO recovery_restriction_suspension_event ("suspensionId", kind, "obligationId", "organizationId", "companyId", "disputeId", "refundCaseId",
@@ -107,6 +122,7 @@ export class RecoverySuspensionService {
           // the event id's identity is the suspension: an obligation may be suspended again after a revocation (S0-C14 WP D finding)
           organizationId: o.organizationId, resource: { type: 'recovery_obligation', id: o.id }, identity: suspensionId,
           changes: { suspension_id: suspensionId, dispute_id: o.disputeId, refund_case_id: e.refundCaseId!, reason_code: SUSPEND_REASON },
+          companyId, // Core V2 DO-64 package 3: the Company Auth confirmed by consuming this receipt
         }, ctx);
       });
     } catch (err) {
@@ -142,6 +158,7 @@ export class RecoverySuspensionService {
     const binding: FraudHoldBinding = { operation: 'recovery_restriction_revoke', audience: 'billing-service', companyId: s.companyId, suspensionId, obligationId: o.id,
       organizationId: s.organizationId, disputeId: s.disputeId, refundCaseId: s.refundCaseId, reasonCode: REVOKE_REASON };
     const consumption = await this.consume(binding, input.receiptSecret, consumeRef, owner);
+    const companyId = provenCompany(binding, consumption);
     try {
       await this.db.tx(async (q) => {
         await q.query(`INSERT INTO recovery_restriction_suspension_event ("suspensionId", kind, "obligationId", "organizationId", "companyId", "disputeId", "refundCaseId",
@@ -149,6 +166,7 @@ export class RecoverySuspensionService {
           [suspensionId, o.id, s.organizationId, s.companyId, s.disputeId, s.refundCaseId, REVOKE_REASON, owner.userId, consumption.receiptId, consumeRef]);
         await this.audit.record(q, 'recovery_restriction.suspension_revoked', {
           organizationId: s.organizationId, resource: { type: 'recovery_obligation', id: o.id }, identity: suspensionId, changes: { suspension_id: suspensionId, reason_code: REVOKE_REASON },
+          companyId, // Core V2 DO-64 package 3: the Company Auth confirmed by consuming this receipt
         }, ctx);
       });
     } catch (err) {

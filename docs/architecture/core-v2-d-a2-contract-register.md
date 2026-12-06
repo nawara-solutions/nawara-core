@@ -1970,6 +1970,27 @@ state, dispatch, allocation, hold or read changes; no migration.
   `test/dr1d-durable-dispatch-responses.e2e-spec.ts` (Y15-Y16, Y22), `dr1a`, `dr1c`, `do76`, `refunds`, `refund-allocation`, `reconciliation`,
   `wrong-amount-captures`, `dr3` and `rlsc1` e2e suites.
 
+**DO-64 package 3: Billing recovery review and recovery restriction scope (dated note, 2026-12-06; the Owner's Phase A ownership review and
+Option A decision, 2026-12-06; DEVELOPMENT AND SIMULATION ONLY; non-retroactive: the notes above are unchanged; DO-59, DO-60, DO-61, DO-68 and
+F7 stay OPEN).** The ownership proof required each Company to rest on authoritative evidence, not only on an immutable row.
+
+| Action | Version | Company asserted |
+|---|---|---|
+| `recovery_review.recorded` (A4) | 1 | none (the review has no Company; the worker records it once per dispute, in the review's transaction) |
+| `recovery_restriction.suspended`, `.suspension_revoked` | 2 | required: the Company Auth answered when it CONSUMED the dedicated `recovery_restriction_suspend` / `_revoke` receipt (Auth consumes only for the active Owner of exactly that Company), equal to the bound Company; the Owner must also be allowed on the obligation's Platform, live. An absent or different answer is refused (503) before anything is written |
+| `recovery_obligation.opened`, `.recovered`, `.written_off` | 1 | **none (F7 gated)** |
+
+- *Why the obligation actions stay unscoped (D-4, D-FL-3, D-FL-4).* An obligation's Company is `billing_platform.companyId` of the assistance
+  request's Platform; that Platform is anchored on the Organization reference, which is not authoritative until F7 (Organization Service
+  answers `409 not_authoritative`). Auth's receipts prove the Owner's Company, not that an Organization belongs to it. An immutable row is
+  therefore not proof of authoritative ownership; scoping these actions needs F7 and a separate decision. The write-off keeps its D-FL-3 rule
+  for `financial_loss.recorded` as well.
+- *Not added.* No Billing excess-allocation producer: `refund_allocation.excess_recorded` is Payment's (package 2, #575).
+- *Unchanged.* Every recovery decision, write-off, suspension rule, financial loss and read; the database guards; no migration.
+- *Evidence.* `libs/audit-contract/test/contract-v2.spec.ts`; audit-service `test/contract-v2.e2e-spec.ts` (G6-C Billing block); Billing
+  `test/recovery.e2e-spec.ts` (the `DO-64` cases and the scope pins on the obligation, write-off, suspension and revocation cases) and
+  `src/fraud-holds/fraud-hold-clients.spec.ts`.
+
 **Cross-references (dated note, 2026-11-12, recorded with FDR-01 v1 and FDR-09 v1; non-retroactive: the findings above are unchanged and no
 finding is duplicated).** These findings restate or extend limits already recorded elsewhere; each is one finding under one identifier.
 

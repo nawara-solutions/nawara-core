@@ -377,7 +377,9 @@ describeWithEnv('S2-Audit.1 audit contract version 2 and trusted scope (real Pos
   describe('G6-C: Billing\'s Company-scoped facts', () => {
     const G6C = ['refund_case.opened', 'refund_case.cancelled', 'refund_case.authorization_relayed', 'refund_case.completed', 'fraud_hold.placed',
       'fraud_hold.released', 'fraud_hold.expired', 'fee_cap.set', 'fee_delegation.granted', 'fee_delegation.revoked', 'fee_proposal.created',
-      'fee_proposal.withdrawn', 'fee_proposal.approved', 'fee_proposal.rejected'] as const;
+      'fee_proposal.withdrawn', 'fee_proposal.approved', 'fee_proposal.rejected',
+      // + Core V2 DO-64 package 3 (the Owner's Option A, 2026-12-06): the Company of Auth's consumed recovery restriction receipt
+      'recovery_restriction.suspended', 'recovery_restriction.suspension_revoked'] as const;
     const billing = (action: (typeof G6C)[number], over: Record<string, unknown> = {}, headers: Record<string, unknown> = {}): EventEnvelope => {
       const id = randomUUID();
       return {
@@ -427,6 +429,12 @@ describeWithEnv('S2-Audit.1 audit contract version 2 and trusted scope (real Pos
       const spoof = { ...base, name: 'audit.invoice.issued', payload: { ...JSON.parse(JSON.stringify(sampleAuditPayload('invoice.issued', 'complete'))), companyId: COMPANY },
         headers: { ...base.headers, source: 'billing-service' } } as EventEnvelope;
       expect(await reason(ingestion.ingest(spoof, verifiedAs(spoof)))).toBe('invalid_scope');
+      // Core V2 DO-64 package 3 (D-4, D-FL-3, D-FL-4; F7 gated): the obligation's own actions and the review can never assert a Company
+      for (const action of ['recovery_obligation.opened', 'recovery_obligation.recovered', 'recovery_obligation.written_off', 'recovery_review.recorded'] as const) {
+        const f = { ...base, name: `audit.${action}`, payload: { ...JSON.parse(JSON.stringify(sampleAuditPayload(action, 'complete'))), companyId: COMPANY },
+          headers: { ...base.headers, source: 'billing-service' } } as EventEnvelope;
+        expect(await reason(ingestion.ingest(f, verifiedAs(f))), action).toBe('invalid_scope');
+      }
       expect(await count()).toBe(before);
     });
 

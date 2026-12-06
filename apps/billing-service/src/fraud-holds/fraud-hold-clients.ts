@@ -18,7 +18,11 @@ export type FraudHoldBinding =
   | { operation: 'recovery_restriction_suspend' | 'recovery_restriction_revoke'; audience: 'billing-service'; companyId: string; suspensionId: string; obligationId: string;
       organizationId: string; disputeId: string; refundCaseId: string; reasonCode: 'refund_chargeback_overlap' | 'owner_reinstated_restriction' };
 
-export interface ReceiptConsumption { receiptId: string; approvedByUserId: string }
+export interface ReceiptConsumption {
+  receiptId: string; approvedByUserId: string;
+  /** Core V2 DO-64 package 3: the Company Auth's consumption answered (the issuing Owner's Company), when the client read it from Auth. */
+  companyId?: string;
+}
 
 /**
  * What Auth's answer PROVES (the S6b rule): a consumption, or a definitive refusal (`receipt_invalid`, `receipt_binding_invalid`,
@@ -68,7 +72,7 @@ export class HttpFraudHoldReceipts implements FraudHoldReceipts {
   private consumption(b: Record<string, any> | null, consumeRef: string, binding: FraudHoldBinding): ReceiptConsumption | null {
     if (!b || typeof b.receiptId !== 'string' || !UUID.test(b.receiptId) || b.consumeRef !== consumeRef || b.companyId !== binding.companyId
       || typeof b.approvedBy?.userId !== 'string' || !UUID.test(b.approvedBy.userId)) return null;
-    return { receiptId: b.receiptId, approvedByUserId: b.approvedBy.userId.toLowerCase() };
+    return { receiptId: b.receiptId, approvedByUserId: b.approvedBy.userId.toLowerCase(), companyId: String(b.companyId).toLowerCase() };
   }
 
   async consume(input: { secret: string; binding: FraudHoldBinding; consumeRef: string }): Promise<ConsumeOutcome> {
