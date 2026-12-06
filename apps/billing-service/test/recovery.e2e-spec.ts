@@ -6572,10 +6572,30 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
               expect(((await get('owner-tok', '?limit=50').expect(200)).body.items as Row[]).filter((r) => r.intentId === x.intentId).map((r) => r.reason)).toEqual(['refund_payout_verified']);
               for (const q of ['?limit=51', '?limit=0', '?kind=other', '?after=x']) await get('owner-tok', q).expect(400);
               await get('operator-tok').expect(403);
-              const page = (await get('owner-tok', '?limit=1').expect(200)).body;
-              expect([page.items.length, typeof page.next]).toEqual([1, 'string']);
-              const next = (await get('owner-tok', `?limit=1&after=${page.next}`).expect(200)).body;
-              expect(next.items[0]?.id ?? null).not.toBe(page.items[0].id);
+              // keyset paging, one row a page: the rows are ordered by their random id and the live Platform check applies AFTER the page is cut, so a
+              // full page of a hidden row is legitimately EMPTY with a cursor (paging moves past it). Walk every page: each is full (a cursor) until the
+              // last; every visible row appears exactly once, in id order; the hidden note never appears.
+              const visibleId = mine.find((r) => r.reason === 'refund_payout_verified')!.id as string;
+              const hiddenId = mine.find((r) => r.reason === 'certificate_expired')!.id as string;
+              const seen: string[] = [];
+              let pages = 0;
+              let emptyPages = 0;
+              for (let after: string | null = null, first = true; first || after !== null; first = false) {
+                const page = (await get('owner-tok', `?limit=1${after ? `&after=${after}` : ''}`).expect(200)).body as { items: Row[]; next: string | null };
+                expect(page.items.length).toBeLessThanOrEqual(1);
+                if (page.items.length === 0 && page.next !== null) emptyPages += 1;
+                seen.push(...page.items.map((r) => r.id as string));
+                expect(page.next === null || typeof page.next === 'string').toBe(true);
+                if (page.next !== null) expect(page.next > (after ?? '')).toBe(true); // the cursor always moves forward
+                after = page.next;
+                expect((pages += 1)).toBeLessThan(1000); // bounded
+              }
+              expect(new Set(seen).size).toBe(seen.length);
+              expect([...seen].sort()).toEqual(seen);
+              expect(seen).toContain(visibleId);
+              expect(seen).not.toContain(hiddenId);
+              expect(pages).toBeGreaterThanOrEqual(2); // the hidden note was paged past (an empty full page, or one shared with no other visible row)
+              expect(emptyPages).toBeGreaterThanOrEqual(1);
               for (const method of ['post', 'put', 'patch', 'delete'] as const) expect((await send(request(on.app.getHttpServer())[method]('/billing/admin/reliance-reviews'), 'owner-tok', key())).status).toBe(404);
             } finally {
               await on.app.close();
