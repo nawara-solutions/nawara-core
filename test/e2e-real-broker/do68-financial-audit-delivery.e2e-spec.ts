@@ -124,6 +124,49 @@ describeWithEnv(
       return wh.status;
     }
 
+    const AUDIT_QUEUE = 'audit-service.audit';
+    const mgmt = async (path: string) => {
+      const m = new URL(env.TEST_RABBITMQ_MGMT_URL);
+      const r = await fetch(`${m.origin}/api${path}`, { headers: { authorization: `Basic ${Buffer.from(`${decodeURIComponent(m.username)}:${decodeURIComponent(m.password)}`).toString('base64')}` } });
+      return { status: r.status, json: await r.json().catch(() => null) as any };
+    };
+    const vhost = () => encodeURIComponent(decodeURIComponent(new URL(env.TEST_RABBITMQ_URL).pathname.slice(1)) || '/');
+    /** The broker's CUMULATIVE acknowledgement count of audit-service's queue (sampled: it may lag, never counts an ack that did not happen). */
+    const auditAcks = async (): Promise<number> => {
+      const r = await mgmt(`/queues/${vhost()}/${AUDIT_QUEUE}`);
+      const ack = r.json?.message_stats?.ack;
+      if (r.status !== 200 || typeof ack !== 'number' || !Number.isInteger(ack) || ack < 1) throw new Error(`no valid acknowledgement counter (status ${r.status})`);
+      return ack;
+    };
+    /** A settled baseline: two equal readings a sampling interval apart (nothing still being acknowledged). */
+    async function settledAcks(): Promise<number> {
+      let prev = await auditAcks();
+      for (;;) {
+        await pause(6000);
+        const now = await auditAcks();
+        if (now === prev) return now;
+        prev = now;
+      }
+    }
+    /**
+     * Audit's OWN idempotency: the producer's committed envelope re-sent byte for byte by the kit's bus under that producer's REAL broker identity (a
+     * relay crash between the broker's confirm and the publication stamp), CONSUMED and ACKNOWLEDGED by audit-service (its cumulative ack count
+     * advanced), and still exactly one record.
+     */
+    async function redelivered(producer: 'billing' | 'payment', eventId: string): Promise<void> {
+      const [row] = await q<{ id: string; name: string; payload: Record<string, unknown>; correlationId: string | null; eventVersion: number; occurredAt: Date; attempts: number }>(producer,
+        `SELECT id::text AS id, name, payload, "correlationId", "eventVersion", "occurredAt", attempts FROM outbox WHERE id = $1`, [eventId]);
+      const baseline = await settledAcks();
+      const identity = producer === 'billing' ? billingIdentity! : paymentIdentity!;
+      const bus = new RabbitMqEventBus({ url: identity.url(env.TEST_RABBITMQ_URL) });
+      try {
+        await bus.publish(outboxEnvelope(row!, `${producer}-service`));
+      } finally {
+        await bus.close();
+      }
+      await waitFor(async () => (await auditAcks()) >= baseline + 1, 60_000, `audit-service acknowledged the redelivery of ${row!.name}\n${tails()}`);
+    }
+
     /** What the live audit-service stored for `action` on `resourceId`, with its trusted (verified-producer) scope row, if any. */
     const stored = (action: string, resourceId: string) => q<Stored>('audit',
       `SELECT r."eventId"::text AS "eventId", r.action, r."sourceService", r."producerIdentityVerified", r."schemaVersion", r."actorType", r."actorId", r."userKind",
@@ -143,7 +186,7 @@ describeWithEnv(
       const [intent] = await outbox();
       expect(intent!.eventVersion, `${action}: the version ${producer} wrote`).toBe(version);
       await waitFor(async () => (await stored(action, resourceId)).length >= 1, 90_000, `audit-service to store ${action} for ${resourceId}\n${tails()}`);
-      await pause(1500); // a duplicate delivery, if any, would land now
+      await redelivered(producer, intent!.id); // the SAME envelope again, under the producer's identity: consumed and acknowledged
       const rows = await stored(action, resourceId);
       expect(rows.length, `${action}: stored exactly once`).toBe(1);
       const r = rows[0]!;
@@ -429,7 +472,7 @@ describeWithEnv(
       await waitFor(async () => (await one('payment', `SELECT status FROM refund_attempt WHERE id = $1`, [r.attemptId]))?.status === 'discrepancy', 30_000, `the discrepancy\n${tails()}`);
       expect(await signed(body), 'the same notification again').toBeLessThan(500);
       const rec = await deliveredOnce('payment', 'refund_attempt.discrepancy_recorded', r.attemptId, 2);
-      expect(rec).toMatchObject({ resourceType: 'refund_attempt', actorType: 'system' });
+      expect(rec).toMatchObject({ resourceType: 'refund_attempt', actorType: 'system', actorId: 'payment_webhook', userKind: null }); // the provider's report
       companyScoped(rec, COMPANY);
       expect(await timeline(owners.a, 'refund_attempt.discrepancy_recorded', r.attemptId), 'the Company\'s Owner sees it').toHaveLength(1);
       expect(await timeline(owners.x, 'refund_attempt.discrepancy_recorded', r.attemptId), 'another Company\'s Owner never does').toEqual([]);
@@ -447,7 +490,7 @@ describeWithEnv(
       const alloc = (await one('payment', `SELECT a."factId"::text AS "factId", a.intended, a.excess FROM refund_allocation a JOIN provider_transaction_fact f ON f.id = a."factId" WHERE f."providerTxnId" = $1`, [txn]))!;
       expect([Number(alloc.intended), Number(alloc.excess)]).toEqual([0, 30]);
       const rec = await deliveredOnce('payment', 'refund_allocation.excess_recorded', alloc.factId, 2);
-      expect(rec).toMatchObject({ resourceType: 'provider_transaction_fact' });
+      expect(rec).toMatchObject({ resourceType: 'provider_transaction_fact', actorType: 'system', actorId: 'payment_webhook', userKind: null }); // allocated with the provider's report
       companyScoped(rec, COMPANY);
       expect(await timeline(owners.a, 'refund_allocation.excess_recorded', alloc.factId)).toHaveLength(1);
       expect(await timeline(owners.x, 'refund_allocation.excess_recorded', alloc.factId)).toEqual([]);
@@ -573,7 +616,8 @@ describeWithEnv(
       } finally {
         await bus.close();
       }
-      await pause(8000); // consumed (stored or dead-lettered) by now
+      await waitFor(async () => (await q('audit', `SELECT 1 FROM audit_record WHERE "eventId"::text = ANY($1::text[])`, [forgedIds])).length === 2, 60_000,
+        `audit-service to receive both forged envelopes\n${tails()}`);
       const forged = await q<{ verified: boolean | null; scopes: number }>('audit', `SELECT r."producerIdentityVerified" AS verified, (SELECT count(*)::int FROM audit_record_scope s WHERE s."recordId" = r.id) AS scopes
         FROM audit_record r WHERE r."eventId"::text = ANY($1::text[])`, [forgedIds]);
       expect(forged, 'both forged envelopes were received and stored as UNVERIFIED, never scoped').toEqual([{ verified: false, scopes: 0 }, { verified: false, scopes: 0 }]);
