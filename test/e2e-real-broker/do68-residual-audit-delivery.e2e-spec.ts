@@ -563,12 +563,12 @@ describeWithEnv(
       // event-specific: a test-only BEFORE INSERT trigger makes THIS obligation's write-off record, and nothing else, wait on an advisory
       // lock the test holds; every other audit insert proceeds. The backend waiting on that key is audit-service inside the write-off's insert
       const D3_KEY = 680_003;
-      const lock = await pools.audit!.connect();
-      await lock.query('SELECT pg_advisory_lock($1)', [D3_KEY]);
-      await q('audit', `CREATE FUNCTION do68_d3_hold() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN
-        IF NEW.action = 'recovery_obligation.written_off' AND NEW."resourceId"::text = '${ob.id}' THEN PERFORM pg_advisory_xact_lock(${D3_KEY}); END IF; RETURN NEW; END$$`);
       const waiters = async () => (await q('audit', `SELECT l.pid FROM pg_locks l WHERE l.locktype = 'advisory' AND l.objid = $1 AND NOT l.granted`, [D3_KEY])).map((r) => r.pid as number);
+      const lock = await pools.audit!.connect();
       try {
+        await lock.query('SELECT pg_advisory_lock($1)', [D3_KEY]);
+        await q('audit', `CREATE FUNCTION do68_d3_hold() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN
+          IF NEW.action = 'recovery_obligation.written_off' AND NEW."resourceId"::text = '${ob.id}' THEN PERFORM pg_advisory_xact_lock(${D3_KEY}); END IF; RETURN NEW; END$$`);
         await q('audit', `CREATE TRIGGER do68_d3 BEFORE INSERT ON audit_record FOR EACH ROW EXECUTE FUNCTION do68_d3_hold()`);
         const r2 = await receipt(owners.a, 'billing.recovery.write_off', writeOffBinding(ob, o.org, amount));
         const w = await writeOff(ob.id, r2.secret);
@@ -583,10 +583,12 @@ describeWithEnv(
         await q('audit', `SELECT pg_terminate_backend($1)`, [blocked]);
         await waitFor(async () => (await waiters()).length === 0, 30_000, 'the killed session gone');
       } finally {
+        // the advisory lock goes FIRST (also after a failure midway): an insert still waiting in the trigger then completes and releases its
+        // table lock, so dropping the trigger can never wait on a transaction that waits on us
+        await lock.query('SELECT pg_advisory_unlock_all()').catch(() => undefined);
+        lock.release();
         await q('audit', `DROP TRIGGER IF EXISTS do68_d3 ON audit_record`).catch(() => undefined);
         await q('audit', `DROP FUNCTION IF EXISTS do68_d3_hold()`).catch(() => undefined);
-        await lock.query('SELECT pg_advisory_unlock($1)', [D3_KEY]).catch(() => undefined);
-        lock.release();
       }
       expect(await stored('recovery_obligation.written_off', ob.id), 'nothing stored by the killed process').toEqual([]);
       await startAuditAgain();
