@@ -154,7 +154,7 @@ const canon = (b: Record<string, unknown>) => JSON.stringify(Object.keys(b).sort
  * fake answer another Company (a string) or none (null), as a defective or forged answer would; `revoked` answers `authority_revoked` (the
  * Owner is no longer the Company's active Owner), which proves nothing.
  */
-const fraudAuth = { issued: new Map<string, IssuedReceipt>(), down: false, revoked: false, answerCompany: undefined as string | null | undefined };
+const fraudAuth = { issued: new Map<string, IssuedReceipt>(), down: false, revoked: false, loseAnswer: false, answerCompany: undefined as string | null | undefined };
 const answeredCompany = (r: IssuedReceipt) => (fraudAuth.answerCompany === undefined ? String(r.binding.companyId) : fraudAuth.answerCompany ?? undefined);
 const fraudHoldReceipts: FraudHoldReceipts = {
   consume: async ({ secret, binding, consumeRef }) => {
@@ -164,6 +164,7 @@ const fraudHoldReceipts: FraudHoldReceipts = {
     if (!r || canon(r.binding) !== canon(binding as never)) return { kind: 'refused', code: 'receipt_invalid' };
     if (r.consumeRef && r.consumeRef !== consumeRef) return { kind: 'unresolved', reason: 'consume_ref_conflict' };
     r.consumeRef = consumeRef;
+    if (fraudAuth.loseAnswer) return { kind: 'unresolved', reason: 'receipt_unavailable' }; // Auth consumed it; the answer was lost: Billing looks it up
     return { kind: 'consumed', consumption: { receiptId: r.id, approvedByUserId: r.issuer, companyId: answeredCompany(r) } };
   },
   lookup: async ({ binding, consumeRef }) => {
@@ -512,6 +513,7 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
     lossesAtPayment.down = false;
     fraudAuth.down = false;
     fraudAuth.revoked = false;
+    fraudAuth.loseAnswer = false;
     fraudAuth.answerCompany = undefined;
     fraudFiles.down = false;
   });
@@ -624,6 +626,9 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
       expect(await reviewOf(partial.disputeId)).toEqual({ reason: 'partial_chargeback' });
       expect((await audit(partial.disputeId)).map((x) => x.name)).toEqual(['audit.recovery_review.recorded']);
       expect((await restrictions()).filter((x) => x.kind === 'T3')).toEqual([]);
+      // the review and its intent were written by ONE transaction: both default to now(), the transaction's start (another transaction, another instant)
+      expect((await admin.query(`SELECT r."recordedAt" = x."occurredAt" AS same FROM recovery_review r JOIN outbox x ON x.name = 'audit.recovery_review.recorded'
+        AND x.payload->'resource'->>'id' = r."disputeId"::text WHERE r."disputeId" = $1`, [partial.disputeId])).rows).toEqual([{ same: true }]);
     });
 
     it('the database: only the full verified loss of this Organization\'s assisted purchase, for its base; one per loss; immutable except its recovery', async () => {
@@ -2768,13 +2773,25 @@ describeWithEnv('organization recovery (Core V2 S6f, simulation) — real Postgr
       expect((await ownerRead(o.obligationId)).body).toMatchObject({ restriction: 'active', suspensions: [] }); // T3 still applies: nothing changed
       expect((await suspend(o.obligationId, { suspensionId: sid, receiptSecret: secret })).status).toBe(201);
       expect((await suspend(o.obligationId, { suspensionId: sid, receiptSecret: secret })).status).toBe(200); // replay: answered, no second intent
+      // the event and its intent were written by ONE transaction: both default to now(), the transaction's start (immutable on the outbox row); an
+      // intent written by another transaction (outside it) would carry another instant
+      const sameTx = async (id: string, kind: string, name: string) => (await admin.query(`SELECT e."recordedAt" = x."occurredAt" AS same FROM recovery_restriction_suspension_event e
+        JOIN outbox x ON x.name = $3 AND x.payload->'changes'->>'suspension_id' = e."suspensionId"::text WHERE e."suspensionId" = $1 AND e.kind = $2`, [id, kind, name])).rows;
+      expect(await sameTx(sid, 'suspended', 'audit.recovery_restriction.suspended')).toEqual([{ same: true }]);
       // revocation: the same rules; a consumption naming another Company is refused and writes nothing
       const rsecret = restrictionReceipt(o, sid, 'revoke');
+      // the LOOKUP path: Auth consumed the receipt but its answer was lost; the lookup's answer must name the bound Company too
+      fraudAuth.loseAnswer = true;
       fraudAuth.answerCompany = OTHER_COMPANY;
+      expect((await revoke(o.obligationId, sid, { receiptSecret: rsecret })).body).toMatchObject({ code: 'recovery_authorization_unresolved' });
+      fraudAuth.answerCompany = null;
       expect((await revoke(o.obligationId, sid, { receiptSecret: rsecret })).body).toMatchObject({ code: 'recovery_authorization_unresolved' });
       fraudAuth.answerCompany = undefined;
       expect((await events(o.obligationId)).map((e: Row) => e.kind)).toEqual(['suspended']);
-      expect((await revoke(o.obligationId, sid, { receiptSecret: rsecret })).status).toBe(201); // the same consumption, found again by its reference
+      expect((await restrictionAudits()).map((x) => x.name)).toEqual(['audit.recovery_restriction.suspended']);
+      expect((await revoke(o.obligationId, sid, { receiptSecret: rsecret })).status).toBe(201); // found by the lookup, with Auth's Company: recorded once
+      fraudAuth.loseAnswer = false;
+      expect(await sameTx(sid, 'revoked', 'audit.recovery_restriction.suspension_revoked')).toEqual([{ same: true }]);
       expect((await revoke(o.obligationId, sid, { receiptSecret: rsecret })).status).toBe(200);
       // exactly one intent per recorded event, each version 2 with the consumed receipt's Company and never a Platform
       expect((await restrictionAudits()).map((x) => [x.name, x.eventVersion, x.payload.companyId, x.payload.platformId])).toEqual([
