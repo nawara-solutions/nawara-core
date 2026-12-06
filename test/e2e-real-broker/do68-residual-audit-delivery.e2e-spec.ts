@@ -210,6 +210,7 @@ describeWithEnv(
     }
 
     // ───────────────────────────────────────────────────────────── setup
+    const refusedIds = new Map<string, string>(); // D9: forged event id -> the refusal Audit must give (removed from the dead letters in teardown)
     let auditEnv: NodeJS.ProcessEnv = {};
     let paymentEnv: NodeJS.ProcessEnv = {};
     /** audit-service, its duplicate and refusal outcomes kept whole (complete lines, never the lossy diagnostic tail); restartable for D3 and D4. */
@@ -355,6 +356,22 @@ describeWithEnv(
       await paymentIdentity?.remove();
       await billingIdentity?.remove();
       if (amqpConn) {
+        // D9's refusals are this suite's own dead letters: removed (by their event ids only, also after a failure midway), so a later suite on the
+        // same broker never sees them; every other dead letter is put back unchanged
+        if (refusedIds.size > 0) {
+          const ch = await amqpConn.createChannel();
+          ch.on('error', () => undefined);
+          const held: import('amqplib').GetMessage[] = [];
+          try {
+            for (let m = await ch.get('audit-service.audit.dead', { noAck: false }); m; m = await ch.get('audit-service.audit.dead', { noAck: false })) held.push(m);
+          } catch { /* no dead-letter queue: nothing to remove */ } finally {
+            for (const m of held) {
+              if (refusedIds.has(String(m.properties.messageId ?? ''))) ch.ack(m);
+              else ch.nack(m, false, true);
+            }
+            await ch.close().catch(() => undefined);
+          }
+        }
         await purgeQueue(BILLING_QUEUE);
         await purgeQueue(`${BILLING_QUEUE}.dead`);
         await amqpConn.close().catch(() => undefined);
@@ -555,10 +572,12 @@ describeWithEnv(
         await waitFor(async () => (await intentOf('billing', 'recovery_obligation.written_off', ob.id))[0]?.publishedAt != null, 60_000, `the write-off intent published\n${tails()}`);
         await waitFor(async () => (await q('audit', `SELECT 1 FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE c.relname = 'audit_record' AND NOT l.granted`)).length > 0, 30_000, 'Audit blocked mid-insert');
         // EVERY audit delivery published since the lock (the write-off's among them) is held by audit-service, unacknowledged, none still ready:
-        // the broker's own view, so the process killed next holds THIS delivery (blocked in its insert or queued behind it in its prefetch)
+        // the broker's own view, so the process killed next holds THIS delivery (blocked in its insert or queued behind it in its prefetch).
+        // At least k: Auth's own audit events share the queue (not counted here), and a Billing or Payment intent can't be acknowledged before
+        // its insert, which the lock blocks
         const since = async () => (await n('billing', `SELECT count(*) AS n FROM outbox WHERE name LIKE 'audit.%' AND "publishedAt" >= $1`, [lockedAt]))
           + (await n('payment', `SELECT count(*) AS n FROM outbox WHERE name LIKE 'audit.%' AND "publishedAt" >= $1`, [lockedAt]));
-        await waitFor(async () => { const qq = (await mgmt(`/queues/${vhost()}/${AUDIT_QUEUE}`)).json; const k = await since(); return k >= 1 && qq?.messages_ready === 0 && qq?.messages_unacknowledged === k; },
+        await waitFor(async () => { const qq = (await mgmt(`/queues/${vhost()}/${AUDIT_QUEUE}`)).json; const k = await since(); return k >= 1 && qq?.messages_ready === 0 && qq?.messages_unacknowledged >= k; },
           30_000, 'every delivery since the lock held unacknowledged by audit-service');
         await restartAudit('kill');
         // a crash takes the process's database sessions with it: its sessions still queued on the lock are ended (their transactions roll back)
@@ -696,7 +715,6 @@ describeWithEnv(
     }, 600_000);
 
     // ───────────────────────────────────────────────────────────── D7: another producer's identity; D9: a Company on an unscoped action
-    const refusedIds = new Map<string, string>(); // forged event id -> the refusal Audit must give
     it('D7: Billing\'s real identity is REFUSED a Payment audit action by the broker; D9: a Company asserted on an unscoped action, even by its real producer, is REFUSED by audit-service (version 2: invalid_scope; version 1: unknown_field), stored nowhere, dead-lettered', async () => {
       expect(n6, 'N6 ran').toBeDefined();
       expect(await billingIdentity!.tryPublish('audit.payment_late_success.recorded'), 'D7').toBe('refused');
