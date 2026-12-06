@@ -194,6 +194,12 @@ export class RecoveryService {
       }
       if (reason) {
         await q.query(`INSERT INTO recovery_review ("disputeId", reason) VALUES ($1, $2)`, [disputeId, reason]);
+        // Core V2 DO-64 A4 (2026-12-03; package 3): the review, once (its key is the dispute: one per dispute, ever), in its own transaction;
+        // unscoped (no Company is proven: an obligation-side Company would rest on the F7-gated Organization reference)
+        await this.audit.record(q, 'recovery_review.recorded', {
+          organizationId: f.organizationId, resource: { type: 'recovery_review', id: disputeId },
+          changes: { assistance_request_id: f.assistanceRequestId, reason },
+        }, ctx);
         this.log.warn(`recovery_review dispute=${disputeId} reason=${reason} — no obligation, no T3; kept for reconciliation (S6h)`);
         return 'review' as const;
       }

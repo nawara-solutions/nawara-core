@@ -97,7 +97,8 @@ export interface CatalogEntry {
    * Core V2 S2-Audit.1: the scope a version-2 event of this action may assert. Granted to the three `authorization_receipt.*` actions
    * (S2-Audit.2, Owner decision D3: Company, from Auth's own Owner–Company row) and, Company only, to the Billing and Payment facts of the
    * approved G6-C matrix (`G6C_COMPANY_SCOPE`) and, optionally, to `financial_loss.recorded` (`CHECKOUT_LOSS_COMPANY_SCOPE`) and to the
-   * refund safety exit (`RECEIPT_BOUND_OPTIONAL_COMPANY_SCOPE`, Core V2 DO-59, 2026-12-03); every other action asserts none.
+   * refund safety exit (`RECEIPT_BOUND_OPTIONAL_COMPANY_SCOPE`, Core V2 DO-59, 2026-12-03) and, required, to the two Owner recovery restriction
+   * suspension actions (`CONSUMED_RECEIPT_COMPANY_SCOPE`, Core V2 DO-64 package 3, 2026-12-06); every other action asserts none.
    */
   scope?: Readonly<ScopeRule>;
   /** Core V2 S2-Audit.2: whether the action records `approvedBy` (only `authorization_receipt.consumed`, D5). */
@@ -184,6 +185,16 @@ const CHECKOUT_LOSS_COMPANY_SCOPE = { company: 'optional' } as const;
  * guard enhancement (Option A) is a separately reviewed proposal.
  */
 const RECEIPT_BOUND_OPTIONAL_COMPANY_SCOPE = { company: 'optional' } as const;
+/**
+ * Core V2 DO-64 package 3 (the Owner's decision, Option A, 2026-12-06): the REQUIRED Company of an Owner's recovery restriction suspension and
+ * its revocation: the Company Auth confirmed when it CONSUMED the dedicated `recovery_restriction_suspend` / `_revoke` receipt (the live
+ * Owner of exactly that Company, allowed on the obligation's Platform), never a value Billing derived on its own.
+ *
+ * Deliberately NOT scoped (D-4, D-FL-3, D-FL-4; F7 gated): `recovery_obligation.opened`, `.recovered` and `.written_off`. An obligation's own
+ * Company comes from `billing_platform` of the assistance request's Platform, which is anchored on the Organization reference; that reference
+ * is not authoritative until F7, so an immutable row is not proof of authoritative ownership. Scoping them needs F7 and a separate decision.
+ */
+const CONSUMED_RECEIPT_COMPANY_SCOPE = { company: 'required' } as const;
 
 
 const SPEC = {
@@ -830,6 +841,7 @@ const SPEC = {
   'recovery_restriction.suspended': {
     producer: 'billing-service', category: 'commercial', since: 1, actors: { user: ['owner'] }, organization: 'required',
     resource: ['recovery_obligation'], subject: NO_SUBJECT, outcomes: OK,
+    scope: CONSUMED_RECEIPT_COMPANY_SCOPE, // Core V2 DO-64 package 3 (2026-12-06): the Company of Auth's consumed receipt
     changes: {
       suspension_id: { type: 'uuid', shape: 'value', required: true },
       dispute_id: { type: 'uuid', shape: 'value', required: true },
@@ -841,6 +853,7 @@ const SPEC = {
   'recovery_restriction.suspension_revoked': {
     producer: 'billing-service', category: 'commercial', since: 1, actors: { user: ['owner'] }, organization: 'required',
     resource: ['recovery_obligation'], subject: NO_SUBJECT, outcomes: OK,
+    scope: CONSUMED_RECEIPT_COMPANY_SCOPE, // Core V2 DO-64 package 3 (2026-12-06): the Company of Auth's consumed receipt
     changes: {
       suspension_id: { type: 'uuid', shape: 'value', required: true },
       reason_code: { type: 'code', shape: 'value', required: true, values: ['owner_reinstated_restriction'] },

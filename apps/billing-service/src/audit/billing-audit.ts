@@ -26,6 +26,7 @@ export type BillingAuditAction =
   | 'subscription_purchase.reversed' // Core V2 S6d (R6D-5): the refund effect worker
   | 'fraud_hold.placed' | 'fraud_hold.released' | 'fraud_hold.expired' // Core V2 S6e-H (H-7): the Owner; the expiry by the sweep
   | 'recovery_obligation.opened' | 'recovery_payment.recorded' | 'recovery_obligation.recovered' // Core V2 S6f (R6F-6)
+  | 'recovery_review.recorded' // Core V2 DO-64 A4 (package 3): a lost assisted chargeback kept for review, unscoped
   | 'recovery_surplus.recorded' | 'recovery_surplus.resolved' | 'recovery_surplus.recipient_confirmed'
   | 'assistance_late_settlement.attested' | 'assistance_late_settlement.applied' | 'cash_return_obligation.superseded' // Core V2 S6g (R6G-9)
   | 'reconciliation_case.opened' | 'reconciliation_case.resolved' | 'financial_loss.recorded' | 'financial_loss.adjusted' | 'recovery_obligation.written_off' // Core V2 S6h-B (R6H-11)

@@ -81,6 +81,8 @@ describe('audit contract version 2 (S2-Audit.1)', () => {
     'refund_attempt.discrepancy_recorded', 'refund_allocation.excess_recorded', // + Core V2 DO-64 A1, A2: after Auth consumed the attempt's receipt
     'refund_case.authorization_relayed', 'refund_case.cancelled', 'refund_case.completed', 'refund_case.opened',
     'provider_fact.associated', // + Core V2 DO-59 (2026-12-03): the verified Owner's own Company, bound by the consumed receipt
+    // + Core V2 DO-64 package 3 (the Owner's Option A, 2026-12-06): the Company of Auth's consumed recovery restriction receipt
+    'recovery_restriction.suspended', 'recovery_restriction.suspension_revoked',
   ];
   // Core V2 DO-59 (the Owner's scope decision, 2026-12-03): OPTIONAL Company, asserted by Payment only when the attempt's receipt was consumed.
   // refund_safety.escalated is deliberately NOT here (the Owner's PR #575 decision, Option B, 2026-12-04): the D-R1E recovery guard binds it to v1.
@@ -94,6 +96,10 @@ describe('audit contract version 2 (S2-Audit.1)', () => {
     for (const a of RECEIPT_OPTIONAL) expect(AUDIT_CATALOG.get(a as AuditAction)!.scope, a).toEqual({ company: 'optional' });
     // the four actions the Owner kept UNSCOPED pending an ownership-proof design (2026-12-03)
     for (const a of ['reconciliation_case.opened', 'reconciliation_case.resolved', 'reconciliation_case.evidence_followed_up', 'financial_loss.adjusted']) expect(AUDIT_CATALOG.get(a as AuditAction)!.scope, a).toBeUndefined();
+    // Core V2 DO-64 package 3 (the Owner's Option A, 2026-12-06; D-4, D-FL-3, D-FL-4): unscoped until F7 and a separate decision; the review has no Company
+    for (const a of ['recovery_obligation.opened', 'recovery_obligation.recovered', 'recovery_obligation.written_off', 'recovery_review.recorded']) {
+      expect([AUDIT_CATALOG.get(a as AuditAction)!.scope, emittedVersion(a as AuditAction)], a).toEqual([undefined, 1]);
+    }
     for (const a of [...RECEIPTS, ...G6C]) expect(AUDIT_CATALOG.get(a as AuditAction)!.scope, a).toEqual({ company: 'required' });
     expect(AUDIT_CATALOG.get(LOSS)!.scope).toEqual({ company: 'optional' });
     expect(AUDIT_CATALOG.get('financial_loss.adjusted')!.scope).toBeUndefined();
