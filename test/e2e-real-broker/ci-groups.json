@@ -39,7 +39,8 @@
       "suites": [
         "r3-failure-evidence-certification.e2e-spec.ts",
         "s0c14-overlap-certification.e2e-spec.ts",
-        "s6-financial-certification.e2e-spec.ts"
+        "s6-financial-certification.e2e-spec.ts",
+        "do68-residual-audit-delivery.e2e-spec.ts"
       ]
     },
     {

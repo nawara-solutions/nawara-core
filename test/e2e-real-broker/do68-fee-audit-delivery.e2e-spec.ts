@@ -12,6 +12,7 @@ import { spawnService, waitFor, waitForHealth, type LiveService } from './suppor
 import { createBillingIdentity, type BillingIdentity } from './support/billing-identity.js';
 import { createAuthIdentity, type AuthIdentity } from './support/auth-identity.js';
 import { billingPolicy, TEST_PLATFORM } from './support/admission.js';
+import { recordDeliveryEvidence } from './support/delivery-evidence.js';
 
 /**
  * Core V2 DO-68 (the Owner's GO of 2026-12-03, decision 4; plan ~/nawara-evidence/do64/do68-real-service-plan.md): cross-process delivery of
@@ -536,6 +537,13 @@ describeWithEnv(
       const text = JSON.stringify(await q('audit', `SELECT row_to_json(r) FROM audit_record r`)) + JSON.stringify(await q('audit', `SELECT row_to_json(s) FROM audit_record_scope s`));
       expect(secrets.length).toBeGreaterThan(10);
       for (const secret of secrets) expect(text.includes(secret), 'a secret reached Audit').toBe(false);
+      // Core V2 DO-68 S4: every fee intent of this suite, stored exactly once as its action, as per-action CI evidence (basis generic)
+      const fee = await intents();
+      const once = await q<{ k: string; action: string; c: number }>('audit', `SELECT "eventId"::text AS k, min(action) AS action, count(*)::int AS c FROM audit_record
+        WHERE "sourceService" = 'billing-service' AND action LIKE 'fee_%' GROUP BY 1`);
+      const byId = new Map(once.map((r) => [r.k, r]));
+      expect(fee.filter((r) => byId.get(r.id)?.c !== 1 || byId.get(r.id)?.action !== r.name.slice('audit.'.length)).map((r) => r.name), 'a fee intent not stored exactly once as itself').toEqual([]);
+      await recordDeliveryEvidence(pools.audit!, 'generic', fee.map((r) => ({ source: 'billing-service', eventId: r.id, action: r.name.slice('audit.'.length) })));
     }, 30_000);
   },
 );

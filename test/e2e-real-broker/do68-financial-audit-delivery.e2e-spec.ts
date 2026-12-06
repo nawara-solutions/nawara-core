@@ -11,6 +11,7 @@ import { spawnService, waitFor, waitForHealth, type LiveService } from './suppor
 import { billingPolicy, TEST_PLATFORM } from './support/admission.js';
 import { createPaymentIdentity, type PaymentIdentity } from './support/payment-identity.js';
 import { createBillingIdentity, type BillingIdentity } from './support/billing-identity.js';
+import { recordDeliveryEvidence } from './support/delivery-evidence.js';
 
 /**
  * Core V2 DO-68 PR 1 (the Owner's GO of 2026-12-06, "DO-68 DELIVERY VALIDATION"; main a9a1a24): cross-process delivery of the DO-64 financial
@@ -188,6 +189,7 @@ describeWithEnv(
       expect(r, action).toMatchObject({ eventId: intent!.id, action, sourceService: `${producer}-service`, producerIdentityVerified: true, schemaVersion: version });
       expect(await outbox(), `${action}: still exactly one intent`).toHaveLength(1);
       claim(action, intent!.id, `${producer}-service`);
+      await recordDeliveryEvidence(pools.audit!, 'named', [{ source: `${producer}-service`, eventId: intent!.id, action }]); // DO-68 S4
       return r;
     }
     /** No trusted scope at all, and no scope column (version 1, unscoped catalog entries). */
@@ -654,6 +656,7 @@ describeWithEnv(
       const counts = await q<{ k: string; c: number }>('audit', `SELECT "sourceService" || ':' || "eventId"::text AS k, count(*)::int AS c FROM audit_record
         WHERE "sourceService" IN ('billing-service', 'payment-service') GROUP BY 1 HAVING count(*) > 1`);
       expect(counts, 'an intent stored more than once').toEqual([]);
+      await recordDeliveryEvidence(pools.audit!, 'generic', all.map((r) => ({ source: r.source, eventId: r.id, action: r.name.slice('audit.'.length) }))); // DO-68 S4
       await auditIdle(); // no delivery or retry still pending before the dead letters are read
       const ch = await amqpConn.createChannel();
       const held: import('amqplib').GetMessage[] = [];
