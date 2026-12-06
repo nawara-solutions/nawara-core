@@ -4441,7 +4441,7 @@ test('A1: the verify command fails closed on a missing group report and passes o
     // Core V2 DO-68 S4: conforming delivery evidence for every proven inventory action (one group's file; any group may hold it)
     const inv = JSON.parse(readFileSync(new URL('../test/e2e-real-broker/do68-action-inventory.json', import.meta.url), 'utf8'));
     const evidence = Object.entries(inv.actions).filter(([, e]) => e.status.startsWith('proven')).map(([action, e]) => JSON.stringify({ suite: 's.e2e-spec.ts',
-      basis: e.status === 'proven_named' ? 'named' : 'generic', action, source: e.producer, eventId: 'e', schemaVersion: e.version, verified: true,
+      basis: e.status === 'proven_named' ? 'named' : 'generic', action, source: e.producer, eventId: '11111111-2222-4333-8444-555555555555', schemaVersion: e.version, verified: true,
       scopeCompany: e.scope === 'company_required', scopePlatform: false }));
     const evidenceFile = join(dir, 'real-broker-report-g1', 'g1.audit-delivery.jsonl');
     writeFileSync(evidenceFile, `${evidence.join('\n')}\n`);
@@ -4495,7 +4495,7 @@ test('DO-68 S4/S5: a proven action needs conforming per-action delivery evidence
     'a.open': { producer: 'billing-service', version: 1, scope: 'none', status: 'unproven' },
     'a.excluded': { producer: 'payment-service', version: 1, scope: 'none', status: 'gated_or_excluded', reason: 'locked' },
   } };
-  const line = (o) => ({ suite: 's.e2e-spec.ts', basis: 'generic', source: 'billing-service', eventId: 'e', schemaVersion: 1, verified: true, scopeCompany: false, scopePlatform: false, ...o });
+  const line = (o) => ({ suite: 's.e2e-spec.ts', basis: 'generic', source: 'billing-service', eventId: '11111111-2222-4333-8444-555555555555', schemaVersion: 1, verified: true, scopeCompany: false, scopePlatform: false, ...o });
   const good = [line({ action: 'a.named', basis: 'named', schemaVersion: 2, scopeCompany: true }), line({ action: 'a.generic', source: 'payment-service' }), line({ action: 'a.open' })];
   const ok = checkRbDeliveryEvidence(inventory, good);
   assert.deepEqual(ok.problems, []);
@@ -4511,6 +4511,13 @@ test('DO-68 S4/S5: a proven action needs conforming per-action delivery evidence
   bad([...good, line({ action: 'a.named', basis: 'named', schemaVersion: 2 })], /scope company=false/, 'a required Company missing');
   bad([...good, line({ action: 'a.unknown' })], /a\.unknown .* is not in/, 'an action outside the inventory');
   bad([...good, line({ action: 'a.generic', source: 'billing-service' })], /stored from billing-service, but its producer is payment-service/, 'another producer');
+  for (const [k, v] of [['eventId', undefined], ['eventId', 'e'], ['suite', undefined], ['basis', undefined], ['basis', 'other'], ['scopeCompany', undefined], ['scopePlatform', 'no'], ['verified', 'true'], ['schemaVersion', '1']]) {
+    const malformed = line({ action: 'a.generic', source: 'payment-service', [k]: v });
+    if (v === undefined) delete malformed[k];
+    const r = checkRbDeliveryEvidence(inventory, [good[0], malformed]);
+    assert.match(r.problems.join('\n'), /a malformed record/, `a record with ${k}=${String(v)} is never evidence`);
+    assert.match(r.problems.join('\n'), /a\.generic is proven_generic/, `and proves nothing (${k})`);
+  }
   const dir = mkdtempSync(join(tmpdir(), 'do68-evidence-'));
   try {
     writeFileSync(join(dir, 'g1.audit-delivery.jsonl'), `${JSON.stringify(good[0])}\nnot json\n`);

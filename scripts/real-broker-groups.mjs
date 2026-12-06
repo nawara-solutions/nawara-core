@@ -247,7 +247,13 @@ export function checkDeliveryEvidence(inventory, lines) {
       : scope === 'company_optional' ? !l.scopePlatform : false;
   const rows = Object.entries(actions).map(([action, e]) => ({ action, status: e.status, producer: e.producer, named: 0, generic: 0, unverified: 0, conformingNamed: 0, conforming: 0, suites: new Set() }));
   const byAction = new Map(rows.map((r) => [r.action, r]));
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
   for (const l of lines) {
+    // a malformed line is never evidence: every field present, of its type (the shape `delivery-evidence.ts` writes)
+    const shape = l !== null && typeof l === 'object' && typeof l.suite === 'string' && /\.e2e-spec\.ts$/.test(l.suite) && (l.basis === 'named' || l.basis === 'generic')
+      && typeof l.action === 'string' && typeof l.source === 'string' && typeof l.eventId === 'string' && UUID.test(l.eventId) && Number.isInteger(l.schemaVersion)
+      && typeof l.verified === 'boolean' && typeof l.scopeCompany === 'boolean' && typeof l.scopePlatform === 'boolean';
+    if (!shape) { problems.push(`delivery evidence: a malformed record (${JSON.stringify(l)?.slice(0, 200)})`); continue; }
     const e = actions[l.action];
     const row = byAction.get(l.action);
     if (!e || !row) { problems.push(`delivery evidence: ${l.action} (${l.suite}) is not in ${INVENTORY}`); continue; }
