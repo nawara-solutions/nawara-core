@@ -558,35 +558,34 @@ describeWithEnv(
         await q('billing', `DROP FUNCTION IF EXISTS do68_d10_refuse()`);
         await q('billing', `DROP SEQUENCE IF EXISTS do68_d10_fired`);
       }
-      // D3: audit-service blocked INSIDE its insert, then KILLED (no ack); the broker redelivers to the restarted process
+      // D3: audit-service blocked INSIDE the write-off's own insert, then KILLED (no ack); the broker redelivers to the restarted process
       await everythingStored();
-      const lockedAt = (await one('billing', `SELECT now() AS t`))!.t as Date;
+      // event-specific: a test-only BEFORE INSERT trigger makes THIS obligation's write-off record, and nothing else, wait on an advisory
+      // lock the test holds; every other audit insert proceeds. The backend waiting on that key is audit-service inside the write-off's insert
+      const D3_KEY = 680_003;
       const lock = await pools.audit!.connect();
+      await lock.query('SELECT pg_advisory_lock($1)', [D3_KEY]);
+      await q('audit', `CREATE FUNCTION do68_d3_hold() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN
+        IF NEW.action = 'recovery_obligation.written_off' AND NEW."resourceId"::text = '${ob.id}' THEN PERFORM pg_advisory_xact_lock(${D3_KEY}); END IF; RETURN NEW; END$$`);
+      const waiters = async () => (await q('audit', `SELECT l.pid FROM pg_locks l WHERE l.locktype = 'advisory' AND l.objid = $1 AND NOT l.granted`, [D3_KEY])).map((r) => r.pid as number);
       try {
-        await lock.query('BEGIN');
-        await lock.query('LOCK TABLE audit_record IN ACCESS EXCLUSIVE MODE');
+        await q('audit', `CREATE TRIGGER do68_d3 BEFORE INSERT ON audit_record FOR EACH ROW EXECUTE FUNCTION do68_d3_hold()`);
         const r2 = await receipt(owners.a, 'billing.recovery.write_off', writeOffBinding(ob, o.org, amount));
         const w = await writeOff(ob.id, r2.secret);
         expect(w.status, `${JSON.stringify(w.json)}\n${tails()}`).toBe(201);
         expect((await one('auth', `SELECT status, "consumedBy" FROM authorization_receipt WHERE id = $1`, [r2.receiptId]))).toEqual({ status: 'consumed', consumedBy: 'billing-service' });
         await waitFor(async () => (await intentOf('billing', 'recovery_obligation.written_off', ob.id))[0]?.publishedAt != null, 60_000, `the write-off intent published\n${tails()}`);
-        await waitFor(async () => (await q('audit', `SELECT 1 FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE c.relname = 'audit_record' AND NOT l.granted`)).length > 0, 30_000, 'Audit blocked mid-insert');
-        // EVERY audit delivery published since the lock (the write-off's among them) is held by audit-service, unacknowledged, none still ready:
-        // the broker's own view, so the process killed next holds THIS delivery (blocked in its insert or queued behind it in its prefetch).
-        // At least k: Auth's own audit events share the queue (not counted here), and a Billing or Payment intent can't be acknowledged before
-        // its insert, which the lock blocks
-        const since = async () => (await n('billing', `SELECT count(*) AS n FROM outbox WHERE name LIKE 'audit.%' AND "publishedAt" >= $1`, [lockedAt]))
-          + (await n('payment', `SELECT count(*) AS n FROM outbox WHERE name LIKE 'audit.%' AND "publishedAt" >= $1`, [lockedAt]));
-        await waitFor(async () => { const qq = (await mgmt(`/queues/${vhost()}/${AUDIT_QUEUE}`)).json; const k = await since(); return k >= 1 && qq?.messages_ready === 0 && qq?.messages_unacknowledged >= k; },
-          30_000, 'every delivery since the lock held unacknowledged by audit-service');
+        await waitFor(async () => (await waiters()).length === 1, 30_000, `audit-service blocked inside THIS write-off's insert\n${tails()}`);
+        const [blocked] = await waiters();
         await restartAudit('kill');
-        // a crash takes the process's database sessions with it: its sessions still queued on the lock are ended (their transactions roll back)
-        // BEFORE the lock is released, so nothing the killed process started can commit afterwards
-        await q('audit', `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND pid <> $1 AND wait_event_type = 'Lock'`,
-          [(await lock.query('SELECT pg_backend_pid() AS p')).rows[0].p]);
-        await waitFor(async () => (await q('audit', `SELECT 1 FROM pg_locks l JOIN pg_class c ON c.oid = l.relation WHERE c.relname = 'audit_record' AND NOT l.granted`)).length === 0, 30_000, 'the killed sessions gone');
+        // a crash takes the process's database sessions with it: the write-off's blocked insert is ended (its transaction rolls back) BEFORE
+        // the lock is released, so nothing the killed process started can commit afterwards
+        await q('audit', `SELECT pg_terminate_backend($1)`, [blocked]);
+        await waitFor(async () => (await waiters()).length === 0, 30_000, 'the killed session gone');
       } finally {
-        await lock.query('ROLLBACK').catch(() => undefined);
+        await q('audit', `DROP TRIGGER IF EXISTS do68_d3 ON audit_record`).catch(() => undefined);
+        await q('audit', `DROP FUNCTION IF EXISTS do68_d3_hold()`).catch(() => undefined);
+        await lock.query('SELECT pg_advisory_unlock($1)', [D3_KEY]).catch(() => undefined);
         lock.release();
       }
       expect(await stored('recovery_obligation.written_off', ob.id), 'nothing stored by the killed process').toEqual([]);
