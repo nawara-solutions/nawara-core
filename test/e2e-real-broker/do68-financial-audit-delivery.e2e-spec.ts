@@ -131,13 +131,18 @@ describeWithEnv(
       return { status: r.status, json: await r.json().catch(() => null) as any };
     };
     const vhost = () => encodeURIComponent(decodeURIComponent(new URL(env.TEST_RABBITMQ_URL).pathname.slice(1)) || '/');
-    /** audit-service settled: nothing ready, nothing unacknowledged, on two readings a sampling interval apart (no delivery or retry pending). */
+    /**
+     * audit-service settled: its queue holds nothing ready or unacknowledged (and has its consumer), and its RETRY queue (the kit's 3 × 5 s delay)
+     * holds nothing, on two readings more than a retry delay apart: no delivery or retry is pending.
+     */
     async function auditIdle(): Promise<void> {
       const idle = async () => {
-        const r = await mgmt(`/queues/${vhost()}/${AUDIT_QUEUE}`);
-        return r.status === 200 && r.json.messages === 0 && r.json.messages_unacknowledged === 0 && r.json.consumers >= 1;
+        const main = await mgmt(`/queues/${vhost()}/${AUDIT_QUEUE}`);
+        const retry = await mgmt(`/queues/${vhost()}/${AUDIT_QUEUE}.retry`);
+        return main.status === 200 && main.json.messages === 0 && main.json.messages_unacknowledged === 0 && main.json.consumers >= 1
+          && retry.status === 200 && retry.json.messages === 0 && retry.json.messages_unacknowledged === 0;
       };
-      await waitFor(async () => (await idle()) && (await pause(6000), await idle()), 120_000, `audit-service to settle\n${tails()}`);
+      await waitFor(async () => (await idle()) && (await pause(7000), await idle()), 180_000, `audit-service to settle\n${tails()}`);
     }
     /**
      * Audit's OWN idempotency: the producer's committed envelope re-sent byte for byte by the kit's bus under that producer's REAL broker identity (a
@@ -154,7 +159,7 @@ describeWithEnv(
       } finally {
         await bus.close();
       }
-      await waitFor(async () => svc.audit!.tail().includes(`audit_event_duplicate eventId=${row!.id} `), 60_000, `audit-service to process the redelivery of ${row!.name} as a duplicate\n${tails()}`);
+      await waitFor(async () => svc.audit!.watched().some((l) => l.includes(`audit_event_duplicate eventId=${row!.id} `)), 60_000, `audit-service to process the redelivery of ${row!.name} as a duplicate\n${tails()}`);
     }
 
     /** What the live audit-service stored for `action` on `resourceId`, with its trusted (verified-producer) scope row, if any. */
@@ -263,7 +268,7 @@ describeWithEnv(
       svc.audit = spawnService('audit', DIR.audit, {
         NODE_ENV: 'test', PORT: String(PORT.audit), DATABASE_URL: dbs.audit!.url, RABBITMQ_URL: env.TEST_RABBITMQ_URL,
         AUTH_SERVICE_URL: URL_.auth, AUDIT_CURSOR_KEYS: `k1:${randomBytes(32).toString('base64')}`, AUDIT_CURSOR_ACTIVE_KEY_ID: 'k1', // AUD-03: Auth's live grants
-      });
+      }, { watch: /audit_event_duplicate eventId=/ }); // every duplicate outcome, kept whole (never the lossy diagnostic tail)
       svc.org = spawnService('organization', DIR.org, {
         NODE_ENV: 'test', PORT: String(PORT.org), DATABASE_URL: dbs.org!.url, AUTH_SERVICE_URL: 'http://127.0.0.1:1',
         SERVICE_TOKENS: `billing-service:${billingRef.digest},payment-service:${paymentRef.digest}`,
@@ -629,6 +634,7 @@ describeWithEnv(
       const required = ['refund_attempt.discrepancy_recorded', 'refund_allocation.excess_recorded', 'provider_observation.quarantined', 'recovery_review.recorded',
         'recovery_restriction.suspended', 'recovery_restriction.suspension_revoked'];
       expect([...claimed.keys()].sort(), 'a required action this run did not produce').toEqual(expect.arrayContaining(required));
+      await auditIdle(); // no delivery or retry still pending before persistence and dead letters are judged
       for (const [action, events] of claimed) {
         for (const [eventId, source] of events) {
           expect(await q('audit', `SELECT action, "sourceService", "producerIdentityVerified" AS verified FROM audit_record WHERE "eventId"::text = $1 AND "sourceService" = $2`, [eventId, source]),
