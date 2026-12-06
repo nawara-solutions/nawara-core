@@ -50,6 +50,7 @@
         "s6b-refund-processing.e2e-spec.ts",
         "s-int-pre-lifecycle-real-auth.e2e-spec.ts",
         "do68-fee-audit-delivery.e2e-spec.ts",
+        "do68-financial-audit-delivery.e2e-spec.ts",
         "stage21c3-certification.e2e-spec.ts",
         "stage4-real-broker-dlq-replay.e2e-spec.ts",
         "stage12-7-real-broker-subscription.e2e-spec.ts",

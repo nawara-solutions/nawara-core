@@ -6,6 +6,11 @@ export interface LiveService {
   kill(): Promise<void>;
   /** The last N lines of stdout+stderr, for a failure's diagnostic message — never asserted on, only printed. */
   tail(): string;
+  /**
+   * Core V2 DO-68: every COMPLETE stdout/stderr line that matched `options.watch` since the start (partial lines are buffered across chunks;
+   * nothing is evicted). Empty when no `watch` was given. For an event-specific observation a test may wait on.
+   */
+  watched(): readonly string[];
 }
 
 /**
@@ -13,21 +18,30 @@ export interface LiveService {
  * imports the service's TypeScript, so this suite proves the real inter-process boundary (HTTP + the real broker),
  * not an in-process shortcut. `cwd` matches how the Dockerfile/Compose run it (`WORKDIR .../dist/..`'s parent).
  */
-export function spawnService(name: string, cwd: string, env: NodeJS.ProcessEnv): LiveService {
+export function spawnService(name: string, cwd: string, env: NodeJS.ProcessEnv, options: { watch?: RegExp } = {}): LiveService {
   const lines: string[] = [];
+  const matched: string[] = [];
+  const partial = { stdout: '', stderr: '' };
+  const observe = (stream: 'stdout' | 'stderr', buf: Buffer) => {
+    if (!options.watch) return;
+    const parts = (partial[stream] + buf.toString('utf8')).split('\n');
+    partial[stream] = parts.pop() ?? '';
+    for (const line of parts) if (options.watch.test(line)) matched.push(line);
+  };
   const push = (buf: Buffer) => {
     for (const line of buf.toString('utf8').split('\n')) if (line.trim()) lines.push(`[${name}] ${line}`);
     if (lines.length > 200) lines.splice(0, lines.length - 200);
   };
   const child = spawn('node', ['dist/main.js'], { cwd, env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'] });
-  child.stdout.on('data', push);
-  child.stderr.on('data', push);
+  child.stdout.on('data', (b: Buffer) => { observe('stdout', b); push(b); });
+  child.stderr.on('data', (b: Buffer) => { observe('stderr', b); push(b); });
   let exited = false;
   child.on('exit', () => {
     exited = true;
   });
   return {
     tail: () => lines.join('\n'),
+    watched: () => matched,
     async kill() {
       if (exited || child.exitCode !== null) return;
       const gone = new Promise<void>((resolve) => child.once('exit', () => resolve()));
