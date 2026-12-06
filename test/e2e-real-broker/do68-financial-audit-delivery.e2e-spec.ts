@@ -131,32 +131,22 @@ describeWithEnv(
       return { status: r.status, json: await r.json().catch(() => null) as any };
     };
     const vhost = () => encodeURIComponent(decodeURIComponent(new URL(env.TEST_RABBITMQ_URL).pathname.slice(1)) || '/');
-    /** The broker's CUMULATIVE acknowledgement count of audit-service's queue (sampled: it may lag, never counts an ack that did not happen). */
-    const auditAcks = async (): Promise<number> => {
-      const r = await mgmt(`/queues/${vhost()}/${AUDIT_QUEUE}`);
-      const ack = r.json?.message_stats?.ack;
-      if (r.status !== 200 || typeof ack !== 'number' || !Number.isInteger(ack) || ack < 1) throw new Error(`no valid acknowledgement counter (status ${r.status})`);
-      return ack;
-    };
-    /** A settled baseline: two equal readings a sampling interval apart (nothing still being acknowledged). */
-    async function settledAcks(): Promise<number> {
-      let prev = await auditAcks();
-      for (;;) {
-        await pause(6000);
-        const now = await auditAcks();
-        if (now === prev) return now;
-        prev = now;
-      }
+    /** audit-service settled: nothing ready, nothing unacknowledged, on two readings a sampling interval apart (no delivery or retry pending). */
+    async function auditIdle(): Promise<void> {
+      const idle = async () => {
+        const r = await mgmt(`/queues/${vhost()}/${AUDIT_QUEUE}`);
+        return r.status === 200 && r.json.messages === 0 && r.json.messages_unacknowledged === 0 && r.json.consumers >= 1;
+      };
+      await waitFor(async () => (await idle()) && (await pause(6000), await idle()), 120_000, `audit-service to settle\n${tails()}`);
     }
     /**
      * Audit's OWN idempotency: the producer's committed envelope re-sent byte for byte by the kit's bus under that producer's REAL broker identity (a
-     * relay crash between the broker's confirm and the publication stamp), CONSUMED and ACKNOWLEDGED by audit-service (its cumulative ack count
-     * advanced), and still exactly one record.
+     * relay crash between the broker's confirm and the publication stamp). Completion is EVENT-SPECIFIC: audit-service logs `audit_event_duplicate`
+     * for THIS event id only after it found the stored record with the same evidence and acknowledged the delivery (never on a retry or a refusal).
      */
     async function redelivered(producer: 'billing' | 'payment', eventId: string): Promise<void> {
       const [row] = await q<{ id: string; name: string; payload: Record<string, unknown>; correlationId: string | null; eventVersion: number; occurredAt: Date; attempts: number }>(producer,
         `SELECT id::text AS id, name, payload, "correlationId", "eventVersion", "occurredAt", attempts FROM outbox WHERE id = $1`, [eventId]);
-      const baseline = await settledAcks();
       const identity = producer === 'billing' ? billingIdentity! : paymentIdentity!;
       const bus = new RabbitMqEventBus({ url: identity.url(env.TEST_RABBITMQ_URL) });
       try {
@@ -164,7 +154,7 @@ describeWithEnv(
       } finally {
         await bus.close();
       }
-      await waitFor(async () => (await auditAcks()) >= baseline + 1, 60_000, `audit-service acknowledged the redelivery of ${row!.name}\n${tails()}`);
+      await waitFor(async () => svc.audit!.tail().includes(`audit_event_duplicate eventId=${row!.id} `), 60_000, `audit-service to process the redelivery of ${row!.name} as a duplicate\n${tails()}`);
     }
 
     /** What the live audit-service stored for `action` on `resourceId`, with its trusted (verified-producer) scope row, if any. */
@@ -573,6 +563,12 @@ describeWithEnv(
       const rr = await receipt(owners.a, 'billing.recovery_restriction.revoke', bind(sid, 'revoke'));
       expect((await call(URL_.billing, 'POST', owners.a.token, `${suspensionPath}/${sid}/revocation`, { receiptSecret: rr.secret }, null)).status).toBe(201);
       expect((await call(URL_.billing, 'POST', owners.a.token, `${suspensionPath}/${sid}/revocation`, { receiptSecret: rr.secret }, null)).status, 'replay').toBe(200);
+      // Auth CONSUMED the revocation receipt too, for Billing, under the revocation's own reference
+      const revoked = (await one('billing', `SELECT "receiptId"::text AS "receiptId", "consumeRef"::text AS "consumeRef" FROM recovery_restriction_suspension_event WHERE "suspensionId" = $1 AND kind = 'revoked'`, [sid]))!;
+      expect(revoked.receiptId).toBe(rr.receiptId);
+      expect((await one('auth', `SELECT status, "consumedBy", "consumeRef"::text AS "consumeRef", "issuerUserId"::text AS issuer FROM authorization_receipt WHERE id = $1`, [rr.receiptId])))
+        .toEqual({ status: 'consumed', consumedBy: 'billing-service', consumeRef: revoked.consumeRef, issuer: owners.a.id });
+      expect(revoked.consumeRef, 'its own reference, not the suspension\'s').not.toBe(sid);
       const v = await deliveredOnce('billing', 'recovery_restriction.suspension_revoked', ob.id, 2);
       expect(v).toMatchObject({ resourceType: 'recovery_obligation', actorType: 'user', actorId: owners.a.id, userKind: 'owner', organizationId: o.org });
       companyScoped(v, COMPANY);
@@ -652,6 +648,7 @@ describeWithEnv(
       const counts = await q<{ k: string; c: number }>('audit', `SELECT "sourceService" || ':' || "eventId"::text AS k, count(*)::int AS c FROM audit_record
         WHERE "sourceService" IN ('billing-service', 'payment-service') GROUP BY 1 HAVING count(*) > 1`);
       expect(counts, 'an intent stored more than once').toEqual([]);
+      await auditIdle(); // no delivery or retry still pending before the dead letters are read
       const ch = await amqpConn.createChannel();
       const held: import('amqplib').GetMessage[] = [];
       try {
