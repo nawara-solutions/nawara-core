@@ -518,6 +518,10 @@ describeWithEnv(
       return pr.json.id as string;
     }
     const reviewOf = (kind: string, paymentRequestId: string) => one('billing', `SELECT id::text AS id FROM stalled_work_review WHERE kind = $1 AND "paymentRequestId" = $2`, [kind, paymentRequestId]);
+    const SWEEP_MS = 2000; // BILLING_STALLED_WORK_SWEEP_INTERVAL_MS above
+    /** Long enough for at least two COMPLETE sweeps to have run since the call. */
+    const throughSweeps = () => pause(3 * SWEEP_MS + 500);
+    const stalledIntents = () => n('billing', `SELECT count(*) AS n FROM outbox WHERE name LIKE 'audit.stalled_work.%'`);
     /** Payment restarted with `policy` for billing-service (the Owner's S3-c: a REAL refusal by Payment's own service policy, on this test only). */
     async function restartPayment(billingOps: string[]): Promise<void> {
       await svc.payment!.stop();
@@ -528,7 +532,12 @@ describeWithEnv(
     }
     // ───────────────────────────────────────────────────────────── stalled_work.auth_fault_* (Payment refuses Billing's own token)
     it('stalled_work.auth_fault_escalated and .auth_fault_exited: Payment\'s REAL policy refuses Billing\'s own token for a sending request (escalated at once); Payment\'s policy restored, the request is sent and the exit is recorded; each stored once, producer-verified, version 1, unscoped; dispatch never stops', async () => {
+      // absent condition: a HEALTHY request is sent, and across complete sweeps nothing is reviewed or produced
+      const healthy = await requestOnly();
+      await waitFor(async () => (await prStatus(healthy))?.status === 'requested', 60_000, `the healthy request sent\n${tails()}`);
+      await throughSweeps();
       expect(await n('billing', `SELECT count(*) AS n FROM stalled_work_review`), 'no stalled work while nothing is stalled').toBe(0);
+      expect(await stalledIntents(), 'no stalled-work audit intent while nothing is stalled').toBe(0);
       const ops = JSON.parse(paymentEnv.PAYMENT_SERVICE_POLICY as string).callers['billing-service'].operations as string[];
       await restartPayment(ops.filter((o) => o !== 'payment.create'));
       let prId = '';
@@ -536,6 +545,10 @@ describeWithEnv(
         prId = await requestOnly();
         await waitFor(async () => !!(await reviewOf('payment_request_auth_fault', prId)), 60_000, `the auth-fault review\n${tails()}`);
         expect((await prStatus(prId))?.status, 'the request stays sending (nothing stops, caps or cancels it)').toBe('sending');
+        // while Payment still refuses: no exit across complete sweeps
+        const open = (await reviewOf('payment_request_auth_fault', prId))!;
+        await throughSweeps();
+        expect(await intentOf('billing', 'stalled_work.auth_fault_exited', open.id), 'no exit while the fault persists').toEqual([]);
       } finally {
         await restartPayment(ops); // never leave Payment refusing
       }
@@ -556,10 +569,20 @@ describeWithEnv(
       let prId = '';
       try {
         prId = await requestOnly();
+        // absent condition: a sending request BELOW the threshold is not escalated
+        await waitFor(async () => Number((await one('billing', `SELECT "sendAttempts" FROM payment_request WHERE id = $1`, [prId]))!.sendAttempts) >= 5, 60_000, 'five send attempts');
+        await throughSweeps();
+        const below = Number((await one('billing', `SELECT "sendAttempts" FROM payment_request WHERE id = $1`, [prId]))!.sendAttempts);
+        expect(below, 'still below the threshold (one re-claim per 3-second stale interval)').toBeLessThan(20);
+        expect(await reviewOf('payment_request_sending', prId), `no review at ${below} of 20 attempts`).toBeUndefined();
         await waitFor(async () => !!(await reviewOf('payment_request_sending', prId)), 240_000, `the sending review (20 attempts)\n${tails()}`);
         const r = (await one('billing', `SELECT status, "sendAttempts" FROM payment_request WHERE id = $1`, [prId]))!;
         expect(r.status, 'review only: still sending').toBe('sending');
         expect(r.sendAttempts).toBeGreaterThanOrEqual(20);
+        // while Payment is still down: no exit across complete sweeps
+        const open = (await reviewOf('payment_request_sending', prId))!;
+        await throughSweeps();
+        expect(await intentOf('billing', 'stalled_work.state_exited', open.id), 'no exit while the request is still sending').toEqual([]);
         await waitFor(async () => Number((await one('billing', `SELECT "sendAttempts" FROM payment_request WHERE id = $1`, [prId]))!.sendAttempts) > r.sendAttempts, 30_000,
           'the dispatcher keeps retrying after the escalation (it caps nothing)');
       } finally {
