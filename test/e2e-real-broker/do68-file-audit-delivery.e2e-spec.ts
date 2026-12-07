@@ -552,6 +552,12 @@ describeWithEnv(
       return { grantId: r.json.grantId as string, fileId };
     }
     /** Nothing at all was produced for (action, resource) by `producer`: no outbox intent, nothing stored. */
+    /** After a replay has settled: still exactly ONE intent and ONE stored record for this action and resource (a replay never emits a fresh event). */
+    async function onlyOne(producer: 'billing' | 'payment', action: string, resourceId: string) {
+      await auditIdle();
+      expect((await intentOf(producer, action, resourceId)).length, `${action}: one intent for ${resourceId} after the replay`).toBe(1);
+      expect((await stored(action, resourceId)).length, `${action}: one stored record for ${resourceId} after the replay`).toBe(1);
+    }
     async function nothingFor(producer: 'billing' | 'payment', action: string, resourceId: string) {
       expect(await intentOf(producer, action, resourceId), `${action}: no intent for ${resourceId}`).toEqual([]);
       expect(await stored(action, resourceId), `${action}: nothing stored for ${resourceId}`).toEqual([]);
@@ -619,6 +625,7 @@ describeWithEnv(
       // replay: the same request answers the hold and produces nothing more
       expect((await place(owners.a, holdId, [good], r.secret)).status).toBe(200);
       expect(await holdIntents(holdId)).toBe(1);
+      await onlyOne('billing', 'fraud_hold.placed', holdId);
       // the release, with its own receipt
       const rel = await receipt(owners.a, 'billing.fraud_hold.release', { operation: 'fraud_hold_release', audience: 'billing-service', companyId: COMPANY, holdId,
         beneficiaryUserId: payerId, productId });
@@ -671,6 +678,7 @@ describeWithEnv(
       expect(ev).toMatchObject({ resourceType: 'payment_dispute', actorType: 'user', actorId: owners.a.id, userKind: 'owner' });
       unscoped(ev);
       expect((await add(good)).status, 'the same evidence again: answered').toBe(200);
+      await onlyOne('payment', 'payment_dispute.evidence_added', d.id);
       const r = await receipt(owners.a, 'payment.dispute.decide', { operation: 'dispute_decision', audience: 'payment-service', companyId: COMPANY, disputeId: d.id, paymentId: p.paymentId,
         decision: 'contest' });
       const decided = await call(URL_.payment, 'POST', owners.a.token, `/payment/admin/disputes/${d.id}/decision`, { decision: 'contest', receiptSecret: r.secret });
@@ -712,7 +720,8 @@ describeWithEnv(
       expect(rs).toMatchObject({ resourceType: 'recovery_surplus', actorType: 'user', actorId: owners.a.id, userKind: 'owner', organizationId: o.org });
       unscoped(rs);
       // only the receiving Organization's administrator confirms (a beneficiary member is refused, nothing produced)
-      expect((await confirm(o.beneficiaries[0]!)).status, 'a non-administrator').toBeGreaterThanOrEqual(400);
+      const refused = await confirm(o.beneficiaries[0]!);
+      expect({ status: refused.status, code: refused.json?.code }, 'the assisted purchase\'s own beneficiary').toEqual({ status: 403, code: 'operation_not_permitted' });
       await nothingFor('billing', 'recovery_surplus.recipient_confirmed', surplusId);
       const confirmed = await confirm(o.admin);
       expect(confirmed.status, `${JSON.stringify(confirmed.json)}\n${tails()}`).toBeLessThan(300);
