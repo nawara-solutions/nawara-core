@@ -835,9 +835,11 @@ const SPEC = {
     purpose: 'The Owner recognized a recovery obligation\'s outstanding principal as a loss, with a dedicated receipt: accounting only, never forgiveness; the obligation and T3 stay.',
   },
   // Core V2 S0-C14 WP A (S0 §1.5 S0-C14 items 10, 11; register AUTH-01 H): the Owner's suspension of T3 for ONE recovery obligation in a refund
-  // and chargeback overlap, and its revocation, each with its own Auth receipt. Version 1, no trusted scope (S2-Audit D3), so they are not on the
-  // Company timeline (DO-59); the Organization is stated, so an Organization read can reach them. The resource is the obligation; the
-  // suspension's own id is a change. No amount: a suspension moves no money and never clears, forgives or resolves the debt.
+  // and chargeback overlap, and its revocation, each with its own Auth receipt. Introduced as version 1 with no trusted scope (S2-Audit D3), off
+  // the Company timeline (DO-59). Since Core V2 DO-64 package 3 (2026-12-06, #576) both REQUIRE the Company of Auth's consumed receipt: version 2,
+  // the verified producer's trusted scope, on the Company timeline (proven cross-process by DO-68 PR 1, #578); `since` stays 1, so an earlier
+  // version-1 event stays valid, unscoped. The Organization is stated, so an Organization read can reach them. The resource is the obligation;
+  // the suspension's own id is a change. No amount: a suspension moves no money and never clears, forgives or resolves the debt.
   'recovery_restriction.suspended': {
     producer: 'billing-service', category: 'commercial', since: 1, actors: { user: ['owner'] }, organization: 'required',
     resource: ['recovery_obligation'], subject: NO_SUBJECT, outcomes: OK,

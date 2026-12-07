@@ -2,6 +2,7 @@ import type { ChannelModel, GetMessage } from 'amqplib';
 import type pg from 'pg';
 import { expect } from 'vitest';
 import { waitFor } from './process.js';
+import { recordDeliveryEvidence } from './delivery-evidence.js';
 
 /**
  * Core V2 DO-68 (test aid shared by the certifications that run the live audit-service): the cross-process delivery check first written as the
@@ -51,5 +52,7 @@ export async function assertAuditDelivery(o: {
   for (const m of deadMessages) ch.nack(m, false, true);
   await ch.close();
   expect(dead.filter((d) => !(d.redacted === true && d.reason === 'malformed_envelope' && d.bodyBytes === 2)), 'an audit dead letter other than the identity probe').toEqual([]);
+  // Core V2 DO-68 S4: every intent just proven stored once, as per-action CI evidence (basis generic)
+  await recordDeliveryEvidence(o.auditAdmin, 'generic', all.map((r) => ({ source: r.source, eventId: r.id, action: r.name.slice('audit.'.length) })));
   return { intents: all.length, actions, deadLetters: dead.length };
 }

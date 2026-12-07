@@ -8,7 +8,8 @@
 //                        JUnit report, then refuse a report that does not hold exactly the group's suites; writes <dir>/<group>.junit.xml
 //                        and <dir>/<group>.timing.json
 //   verify <dir>         every group's report present once; together they hold every discovered suite exactly once; every test passed,
-//                        none failed, errored or skipped; a per-suite timing table (and $GITHUB_STEP_SUMMARY when set)
+//                        none failed, errored or skipped; a per-suite timing table (and $GITHUB_STEP_SUMMARY when set); and (Core V2
+//                        DO-68 S4/S5) the per-action audit delivery counts of every group, checked against the DO-68 action inventory
 //
 // The guard never fixes an expected test count: a suite added with tests is accepted once it is assigned to a group, and a suite that
 // runs no test, or a skipped test, is refused.
@@ -21,6 +22,8 @@ export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 export const SUITE_DIR = 'test/e2e-real-broker';
 export const MANIFEST = `${SUITE_DIR}/ci-groups.json`;
 export const VITEST_CONFIG = `${SUITE_DIR}/vitest.config.ts`;
+/** Core V2 DO-68 S5: the frozen acceptance inventory of every Billing and Payment audit action (kept equal to the catalog by audit-contract's tests). */
+export const INVENTORY = `${SUITE_DIR}/do68-action-inventory.json`;
 const SPEC = /\.e2e-spec\.ts$/;
 const SUITE_PATH = /^[A-Za-z0-9][A-Za-z0-9._/-]*\.e2e-spec\.ts$/;
 const GROUP_ID = /^[a-z][a-z0-9-]{0,30}$/;
@@ -225,6 +228,71 @@ export function checkAllReports(manifest, discovered, reports) {
   return { problems, rows, tests: rows.reduce((a, r) => a + (Number.isInteger(r.tests) ? r.tests : 0), 0) };
 }
 
+/**
+ * Core V2 DO-68 S4 (the Owner's GO of 2026-12-06): the per-action audit delivery evidence of a full run (the JSON lines the suites append
+ * through `test/e2e-real-broker/support/delivery-evidence.ts`), checked against the DO-68 inventory. A line conforms when Audit stored it as
+ * producer-VERIFIED, with the action's emitted version and exactly its cataloged scope. Problems (the run fails):
+ *   * a line for an action the inventory does not hold, or from another producer than the action's;
+ *   * a VERIFIED line that breaks the action's contract (version or scope): a verified producer stored something the catalog forbids;
+ *   * a `proven_named` action with no conforming NAMED line in this run, a `proven_generic` action with no conforming line at all:
+ *     an action that was never produced (or never stored as its contract says) is never proven.
+ * An unverified line (a suite without the producer's real broker identity) proves nothing and is only counted. An `unproven` action with
+ * conforming evidence is reported as eligible for promotion, never promoted here. Returns one row per inventory action.
+ */
+export function checkDeliveryEvidence(inventory, lines) {
+  const problems = [];
+  const actions = inventory?.actions ?? {};
+  const scopeOk = (scope, l) => scope === 'none' ? !l.scopeCompany && !l.scopePlatform
+    : scope === 'company_required' ? l.scopeCompany && !l.scopePlatform
+      : scope === 'company_optional' ? !l.scopePlatform : false;
+  const rows = Object.entries(actions).map(([action, e]) => ({ action, status: e.status, producer: e.producer, named: 0, generic: 0, unverified: 0, conformingNamed: 0, conforming: 0, suites: new Set() }));
+  const byAction = new Map(rows.map((r) => [r.action, r]));
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+  for (const l of lines) {
+    // a malformed line is never evidence: every field present, of its type (the shape `delivery-evidence.ts` writes)
+    const shape = l !== null && typeof l === 'object' && typeof l.suite === 'string' && /\.e2e-spec\.ts$/.test(l.suite) && (l.basis === 'named' || l.basis === 'generic')
+      && typeof l.action === 'string' && typeof l.source === 'string' && typeof l.eventId === 'string' && UUID.test(l.eventId) && Number.isInteger(l.schemaVersion)
+      && typeof l.verified === 'boolean' && typeof l.scopeCompany === 'boolean' && typeof l.scopePlatform === 'boolean';
+    if (!shape) { problems.push(`delivery evidence: a malformed record (${JSON.stringify(l)?.slice(0, 200)})`); continue; }
+    const e = actions[l.action];
+    const row = byAction.get(l.action);
+    if (!e || !row) { problems.push(`delivery evidence: ${l.action} (${l.suite}) is not in ${INVENTORY}`); continue; }
+    if (l.source !== e.producer) { problems.push(`delivery evidence: ${l.action} stored from ${l.source}, but its producer is ${e.producer} (${l.suite})`); continue; }
+    row.suites.add(l.suite);
+    if (l.basis === 'named') row.named++; else row.generic++;
+    if (l.verified !== true) { row.unverified++; continue; }
+    const ok = l.schemaVersion === e.version && scopeOk(e.scope, l);
+    if (!ok) { problems.push(`delivery evidence: ${l.action} stored VERIFIED as version ${l.schemaVersion} scope company=${l.scopeCompany} platform=${l.scopePlatform}, its contract is version ${e.version} scope ${e.scope} (${l.suite} ${l.eventId})`); continue; }
+    row.conforming++;
+    if (l.basis === 'named') row.conformingNamed++;
+  }
+  for (const r of rows) {
+    if (r.status === 'proven_named' && r.conformingNamed === 0) problems.push(`delivery evidence: ${r.action} is proven_named in ${INVENTORY}, but no named case produced and stored it as its contract says in this run`);
+    if (r.status === 'proven_generic' && r.conforming === 0) problems.push(`delivery evidence: ${r.action} is proven_generic in ${INVENTORY}, but no suite produced and stored it, producer-verified, as its contract says in this run`);
+  }
+  const promotable = rows.filter((r) => r.status === 'unproven' && r.conforming > 0).map((r) => r.action);
+  return { problems, rows: rows.map((r) => ({ ...r, suites: [...r.suites].sort() })), promotable };
+}
+
+/** The evidence lines under `dir` (any depth), from every `<group>.audit-delivery.jsonl`; a line that is not JSON is a problem. */
+export function collectDeliveryEvidence(dir) {
+  const lines = [];
+  const problems = [];
+  const walk = (d) => {
+    for (const name of readdirSync(d)) {
+      const p = join(d, name);
+      if (statSync(p).isDirectory()) walk(p);
+      else if (name.endsWith('.audit-delivery.jsonl')) {
+        for (const t of readFileSync(p, 'utf8').split('\n').filter((x) => x.trim())) {
+          try { lines.push(JSON.parse(t)); } catch { problems.push(`delivery evidence: ${name}: a line that is not JSON`); }
+        }
+      }
+    }
+  };
+  if (existsSync(dir)) walk(dir);
+  return { lines, problems };
+}
+
 /** Reports under `dir` (any depth: download-artifact puts each artifact in its own folder), by group id from `<id>.junit.xml`. */
 export function collectReports(dir) {
   const out = {};
@@ -269,8 +337,11 @@ function main(argv) {
     const junit = join(dir, `${groupId}.junit.xml`);
     const startedAt = new Date();
     console.log(`group ${groupId}: ${group.suites.length} suites, in sequence: ${group.suites.join(' ')}`);
+    // Core V2 DO-68 S4: the group's per-action audit delivery evidence, uploaded with its report (a fresh file: never an earlier run's lines)
+    const evidence = join(dir, `${groupId}.audit-delivery.jsonl`);
+    writeFileSync(evidence, '');
     const r = spawnSync('npm', ['run', 'test:e2e', '-w', '@nawara/e2e-real-broker', '--', '--reporter=default', '--reporter=junit', `--outputFile.junit=${junit}`, ...group.suites],
-      { cwd: REPO_ROOT, stdio: 'inherit' });
+      { cwd: REPO_ROOT, stdio: 'inherit', env: { ...process.env, AUDIT_DELIVERY_EVIDENCE: evidence } });
     const finishedAt = new Date();
     const exitCode = r.status ?? 1;
     const timing = { group: groupId, suites: group.suites, startedAt: startedAt.toISOString(), finishedAt: finishedAt.toISOString(), wallSeconds: (finishedAt - startedAt) / 1000, exitCode };
@@ -291,10 +362,18 @@ function main(argv) {
     const table = ['| group | suite | tests | seconds |', '|---|---|---:|---:|', ...rows.map((r) => `| ${r.group} | ${r.suite} | ${r.tests} | ${Number(r.seconds).toFixed(1)} |`)].join('\n');
     const timings = Object.values(collectTimings(dir)).map((t) => `| ${t.group} | ${t.wallSeconds?.toFixed?.(1) ?? '?'} | ${t.exitCode} |`);
     const summary = `### Real-broker suites: ${rows.length} suites, ${tests} tests\n\n${table}\n\n| group | wall seconds | exit |\n|---|---:|---:|\n${timings.join('\n')}\n`;
-    console.log(summary);
-    if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary);
-    if (config.length || problems.length) fail([...config, ...problems]);
-    console.log(`real-broker groups: every discovered suite ran exactly once; ${tests} tests passed; none failed or skipped`);
+    // Core V2 DO-68 S4/S5: explicit per-action delivery counts, checked against the inventory
+    const collected = collectDeliveryEvidence(dir);
+    const delivery = checkDeliveryEvidence(JSON.parse(readFileSync(join(REPO_ROOT, INVENTORY), 'utf8')), collected.lines);
+    const perAction = ['| action | producer | inventory | named | generic | unverified | conforming | suites |', '|---|---|---|---:|---:|---:|---:|---|',
+      ...delivery.rows.map((r) => `| ${r.action} | ${r.producer} | ${r.status} | ${r.named} | ${r.generic} | ${r.unverified} | ${r.conforming} | ${r.suites.join(' ')} |`)].join('\n');
+    const counts = Object.entries(delivery.rows.reduce((a, r) => ({ ...a, [r.status]: (a[r.status] ?? 0) + 1 }), {})).map(([k, v]) => `${k} ${v}`).join(', ');
+    const deliverySummary = `\n### DO-68 audit delivery evidence: ${collected.lines.length} records, ${delivery.rows.length} inventory actions (${counts})\n\n${perAction}\n\n` +
+      `Eligible for promotion (conforming evidence, still unproven in the inventory): ${delivery.promotable.join(', ') || 'none'}\n`;
+    console.log(summary + deliverySummary);
+    if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary + deliverySummary);
+    if (config.length || problems.length || collected.problems.length || delivery.problems.length) fail([...config, ...problems, ...collected.problems, ...delivery.problems]);
+    console.log(`real-broker groups: every discovered suite ran exactly once; ${tests} tests passed; none failed or skipped; every proven DO-68 action was delivered as its contract says`);
     return;
   }
   fail(['usage: real-broker-groups.mjs plan | run <group> <dir> | verify <dir>']);

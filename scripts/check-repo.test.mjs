@@ -11,6 +11,7 @@ import { ON_DEMAND_WORKFLOWS, checkOnDemandWorkflow } from './lib/checks.mjs';
 import { REPAIR_AUDIT_ACTIONS, REPAIR_AUDIT_PRODUCER, REPAIR_AUDIT_SCAN, REPAIR_AUDIT_TESTS, checkRepairAuditProducerScope, repairAuditScanned } from './lib/checks.mjs';
 import { ALERT_CATALOG, BROKER_ALARMS, CI_AGGREGATE, checkCiClassify, CORE_JOBS, GRAFANA_DASHBOARDS, PROMETHEUS_SELF_METRICS, PRODUCTION_GROUP, checkAlertRules, checkAuthErrorCoverage, checkCiAggregate, checkCiConcurrency, checkCiCoverage, checkActionPins, checkDigestDeploy, checkHierarchyFixtures, checkImageBuild, checkImagePins, checkLocalGrafana, checkLocalObservability, checkTypedConfirmation, checkNoPlatformIdOnFinancialRecords, checkSource, checkWorkflowSafety, SBOM_GENERATOR, checkMetricsClientImport, metricsClientReferences, CALLER_POLICY_MODULES, checkCallerPolicyInventory, checkCallerPolicyModule, staticModuleSpecifiers, workspaceAppPackages, DEVELOPMENT_SECRET_CATALOG, DOCKER_CONTEXT_EXCLUDED, ENV_PATHS_IGNORED, PROCESS_ENV_BOUNDARY, checkDevelopmentSecretCatalog, checkDockerContext, checkEnvIgnorePolicy, checkEnvTemplates, checkReadmeEnvironmentCoverage, checkTrackedEnvFiles, developmentSecretCatalog, dockerIgnoreExcludes, envAssignments, gitIgnoreProbe, gitTrackedFiles, isEnvTemplate, isServiceConfigSource, sourceFacts, ENV_READER_CLIS, ENV_READER_CLI_RESOLVERS, checkEnvReaderClis, checkNodeToolchain, nodeMajor, checkCiWorkspaceCoverage, GENERICITY_HISTORICAL_LINES, checkEventContracts, usesEventTraffic, EVENT_CONTRACT_EXEMPT, checkOutboxRetentionEligibility, outboxIdSources, OUTBOX_RETENTION_APPROVED_SERVICES } from './lib/checks.mjs';
 import ts from 'typescript';
+import { checkDeliveryEvidence as checkRbDeliveryEvidence, collectDeliveryEvidence as collectRbDeliveryEvidence } from './real-broker-groups.mjs';
 import { checkAllReports as checkAllRbReports, checkManifest as checkRbManifest, checkRealBrokerGroups, checkRealBrokerJobs, checkVitestConfig as checkRbVitestConfig, discoverSuites as rbDiscoverSuites, loadManifest as rbLoadManifest, matrixOf as rbMatrixOf } from './real-broker-groups.mjs';
 import { BACKUP_ENVIRONMENT, SCHEDULED_BACKUP_CRON, SCHEDULED_BACKUP_GUARD, SCHEDULED_BACKUP_SECRETS, checkScheduledBackupEntry, checkScheduledBackupVerifier } from './lib/checks.mjs';
 import { BACKUP_DESTINATION_ENV, BACKUP_JOB, BACKUP_JOB_SECRETS, BACKUP_PACKAGE_RUN, BACKUP_PERMISSIONS, BACKUP_REMOTE_SCRIPT, BACKUP_SSH_ACTION, BACKUP_SSH_WITH, BACKUP_TAG, BACKUP_TAILSCALE_WITH, BACKUP_WORKFLOW, SSH_ACTION_INPUTS, checkDroneSshFiles } from './lib/checks.mjs';
@@ -4437,10 +4438,23 @@ test('A1: the verify command fails closed on a missing group report and passes o
       writeFileSync(join(sub, `${id}.junit.xml`), xml);
       writeFileSync(join(sub, `${id}.timing.json`), JSON.stringify({ group: id, wallSeconds: 1, exitCode: 0 }));
     }
+    // Core V2 DO-68 S4: conforming delivery evidence for every proven inventory action (one group's file; any group may hold it)
+    const inv = JSON.parse(readFileSync(new URL('../test/e2e-real-broker/do68-action-inventory.json', import.meta.url), 'utf8'));
+    const evidence = Object.entries(inv.actions).filter(([, e]) => e.status.startsWith('proven')).map(([action, e]) => JSON.stringify({ suite: 's.e2e-spec.ts',
+      basis: e.status === 'proven_named' ? 'named' : 'generic', action, source: e.producer, eventId: '11111111-2222-4333-8444-555555555555', schemaVersion: e.version, verified: true,
+      scopeCompany: e.scope === 'company_required', scopePlatform: false }));
+    const evidenceFile = join(dir, 'real-broker-report-g1', 'g1.audit-delivery.jsonl');
+    writeFileSync(evidenceFile, `${evidence.join('\n')}\n`);
     const cli = (d) => spawnSync(process.execPath, [new URL('./real-broker-groups.mjs', import.meta.url).pathname, 'verify', d], { encoding: 'utf8', env: { ...process.env, GITHUB_STEP_SUMMARY: '' } });
     const pass = cli(dir);
     assert.equal(pass.status, 0, pass.stderr);
     assert.match(pass.stdout, /every discovered suite ran exactly once/);
+    assert.match(pass.stdout, /DO-68 audit delivery evidence: \d+ records, 84 inventory actions/);
+    writeFileSync(evidenceFile, `${evidence.slice(1).join('\n')}\n`);
+    const unproven = cli(dir);
+    assert.equal(unproven.status, 1, 'a proven action with no evidence in the run fails the verify job');
+    assert.match(unproven.stderr, /delivery evidence: .* is proven_(named|generic)/);
+    writeFileSync(evidenceFile, `${evidence.join('\n')}\n`);
     rmSync(join(dir, 'real-broker-report-g2'), { recursive: true });
     const fail = cli(dir);
     assert.equal(fail.status, 1);
@@ -4472,4 +4486,53 @@ test('DO-43b: only a reviewed service may opt into the dead-letter observer, and
   // awaiting the observer, or bypassing observeDeadLetter, is refused
   assert.match(checkDeadLetterObservationOptIn({}, bus.replace("this.observeDeadLetter(sub, attempt, 'attempted');", "await this.observeDeadLetter(sub, attempt, 'attempted');")).join(), /never awaited/);
   assert.match(checkDeadLetterObservationOptIn({}, bus.replace('private observeDeadLetter(', 'private tellObserver(')).join(), /must go through observeDeadLetter/);
+});
+
+test('DO-68 S4/S5: a proven action needs conforming per-action delivery evidence in the run; a verified contract breach, an unknown action or another producer fails', () => {
+  const inventory = { actions: {
+    'a.named': { producer: 'billing-service', version: 2, scope: 'company_required', status: 'proven_named' },
+    'a.generic': { producer: 'payment-service', version: 1, scope: 'none', status: 'proven_generic' },
+    'a.open': { producer: 'billing-service', version: 1, scope: 'none', status: 'unproven' },
+    'a.excluded': { producer: 'payment-service', version: 1, scope: 'none', status: 'gated_or_excluded', reason: 'locked' },
+  } };
+  const line = (o) => ({ suite: 's.e2e-spec.ts', basis: 'generic', source: 'billing-service', eventId: '11111111-2222-4333-8444-555555555555', schemaVersion: 1, verified: true, scopeCompany: false, scopePlatform: false, ...o });
+  const good = [line({ action: 'a.named', basis: 'named', schemaVersion: 2, scopeCompany: true }), line({ action: 'a.generic', source: 'payment-service' }), line({ action: 'a.open' })];
+  const ok = checkRbDeliveryEvidence(inventory, good);
+  assert.deepEqual(ok.problems, []);
+  assert.deepEqual(ok.promotable, ['a.open'], 'an unproven action with conforming evidence is reported, never promoted');
+  assert.equal(ok.rows.find((r) => r.action === 'a.named').conformingNamed, 1);
+  const bad = (lines, re, what) => assert.match(checkRbDeliveryEvidence(inventory, lines).problems.join('\n'), re, what);
+  bad(good.slice(1), /a\.named is proven_named .* no named case produced/, 'a named action never produced');
+  bad([line({ action: 'a.named', basis: 'generic', schemaVersion: 2, scopeCompany: true }), good[1]], /a\.named is proven_named/, 'generic evidence never proves a named action');
+  bad([good[0]], /a\.generic is proven_generic .* no suite produced/, 'a generic action never produced');
+  bad([good[0], line({ action: 'a.generic', source: 'payment-service', verified: false })], /a\.generic is proven_generic/, 'an unverified record proves nothing');
+  bad([...good, line({ action: 'a.generic', source: 'payment-service', scopeCompany: true })], /stored VERIFIED as version 1 scope company=true/, 'a verified scope on an unscoped action');
+  bad([...good, line({ action: 'a.named', basis: 'named', schemaVersion: 1, scopeCompany: true })], /its contract is version 2/, 'the wrong version');
+  bad([...good, line({ action: 'a.named', basis: 'named', schemaVersion: 2 })], /scope company=false/, 'a required Company missing');
+  bad([...good, line({ action: 'a.unknown' })], /a\.unknown .* is not in/, 'an action outside the inventory');
+  bad([...good, line({ action: 'a.generic', source: 'billing-service' })], /stored from billing-service, but its producer is payment-service/, 'another producer');
+  for (const [k, v] of [['eventId', undefined], ['eventId', 'e'], ['suite', undefined], ['basis', undefined], ['basis', 'other'], ['scopeCompany', undefined], ['scopePlatform', 'no'], ['verified', 'true'], ['schemaVersion', '1']]) {
+    const malformed = line({ action: 'a.generic', source: 'payment-service', [k]: v });
+    if (v === undefined) delete malformed[k];
+    const r = checkRbDeliveryEvidence(inventory, [good[0], malformed]);
+    assert.match(r.problems.join('\n'), /a malformed record/, `a record with ${k}=${String(v)} is never evidence`);
+    assert.match(r.problems.join('\n'), /a\.generic is proven_generic/, `and proves nothing (${k})`);
+  }
+  const dir = mkdtempSync(join(tmpdir(), 'do68-evidence-'));
+  try {
+    writeFileSync(join(dir, 'g1.audit-delivery.jsonl'), `${JSON.stringify(good[0])}\nnot json\n`);
+    const c = collectRbDeliveryEvidence(dir);
+    assert.equal(c.lines.length, 1);
+    assert.match(c.problems.join(), /a line that is not JSON/);
+  } finally {
+    rmSync(dir, { recursive: true });
+  }
+});
+
+test('DO-68 S5: the committed inventory is well-formed for the verify job (every action classified, the expected statuses only)', () => {
+  const inv = JSON.parse(readFileSync(new URL('../test/e2e-real-broker/do68-action-inventory.json', import.meta.url), 'utf8'));
+  const entries = Object.values(inv.actions);
+  assert.equal(entries.length, 84, 'the frozen Billing and Payment scope (the catalog equality itself is audit-contract\'s test)');
+  for (const e of entries) assert.ok(['proven_named', 'proven_generic', 'unproven', 'gated_or_excluded'].includes(e.status));
+  assert.deepEqual(checkRbDeliveryEvidence(inv, []).problems.length, entries.filter((e) => e.status.startsWith('proven')).length, 'with no evidence, every proven action is refused');
 });

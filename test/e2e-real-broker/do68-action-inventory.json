@@ -1,0 +1,556 @@
+{
+  "description": "Core V2 DO-68 S5 (the Owner's GO of 2026-12-06): the frozen DO-68 acceptance inventory of every Billing and Payment audit action. status: proven_named (a named DO-68 case: its own intent, stored once, redelivered, version and scope asserted), proven_generic (a whole-run delivery check: every intent stored exactly once, none dead-lettered), unproven, gated_or_excluded. A proven status is never a claim by itself: Core CI's real-broker verify job requires, in THIS run, conforming per-action delivery evidence (producer-verified, the cataloged version, the cataloged scope) for every proven action, and fails otherwise. libs/audit-contract/test/do68-inventory.spec.ts keeps it equal to the catalog. DO-68 stays OPEN until its acceptance criteria are demonstrated and separately reviewed.",
+  "actions": {
+    "assistance_dispute.opened": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven"
+    },
+    "assistance_dispute.resolved": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven"
+    },
+    "assistance_dispute.responded": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven"
+    },
+    "assistance_late_settlement.applied": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven"
+    },
+    "assistance_late_settlement.attested": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven"
+    },
+    "assistance_request.cash_collection_reported": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_generic",
+      "evidence": "Core CI 47691957247 (PR #579, 9ff6637): conforming producer-verified generic evidence, no unverified record"
+    },
+    "assistance_request.corrected": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven"
+    },
+    "assistance_request.created": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_generic",
+      "evidence": "Core CI 47691957247 (PR #579, 9ff6637): conforming producer-verified generic evidence, no unverified record"
+    },
+    "assistance_request.declined": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven"
+    },
+    "assistance_request.settlement_requested": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_generic",
+      "evidence": "Core CI 47691957247 (PR #579, 9ff6637): conforming producer-verified generic evidence, no unverified record"
+    },
+    "cash_return_obligation.confirmed": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_generic",
+      "evidence": "Core CI 47691957247 (PR #579, 9ff6637): conforming producer-verified generic evidence, no unverified record"
+    },
+    "cash_return_obligation.opened": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_generic"
+    },
+    "cash_return_obligation.return_reported": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_generic",
+      "evidence": "Core CI 47691957247 (PR #579, 9ff6637): conforming producer-verified generic evidence, no unverified record"
+    },
+    "cash_return_obligation.superseded": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven"
+    },
+    "fee_cap.set": {
+      "producer": "billing-service",
+      "version": 2,
+      "scope": "company_required",
+      "status": "proven_generic"
+    },
+    "fee_delegation.granted": {
+      "producer": "billing-service",
+      "version": 2,
+      "scope": "company_required",
+      "status": "proven_generic"
+    },
+    "fee_delegation.revoked": {
+      "producer": "billing-service",
+      "version": 2,
+      "scope": "company_required",
+      "status": "proven_generic"
+    },
+    "fee_proposal.approved": {
+      "producer": "billing-service",
+      "version": 2,
+      "scope": "company_required",
+      "status": "proven_generic"
+    },
+    "fee_proposal.created": {
+      "producer": "billing-service",
+      "version": 2,
+      "scope": "company_required",
+      "status": "proven_generic"
+    },
+    "fee_proposal.rejected": {
+      "producer": "billing-service",
+      "version": 2,
+      "scope": "company_required",
+      "status": "proven_generic"
+    },
+    "fee_proposal.withdrawn": {
+      "producer": "billing-service",
+      "version": 2,
+      "scope": "company_required",
+      "status": "proven_generic"
+    },
+    "financial_loss.adjusted": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_named",
+      "suite": "do68-residual-audit-delivery.e2e-spec.ts"
+    },
+    "financial_loss.recorded": {
+      "producer": "billing-service",
+      "version": 2,
+      "scope": "company_optional",
+      "status": "proven_generic"
+    },
+    "fraud_hold.expired": {
+      "producer": "billing-service",
+      "version": 2,
+      "scope": "company_required",
+      "status": "unproven",
+      "lane": "file",
+      "reason": "needs the real File service (Owner decision S1): the separately reviewable File lane"
+    },
+    "fraud_hold.placed": {
+      "producer": "billing-service",
+      "version": 2,
+      "scope": "company_required",
+      "status": "unproven",
+      "lane": "file",
+      "reason": "needs the real File service (Owner decision S1): the separately reviewable File lane"
+    },
+    "fraud_hold.released": {
+      "producer": "billing-service",
+      "version": 2,
+      "scope": "company_required",
+      "status": "unproven",
+      "lane": "file",
+      "reason": "needs the real File service (Owner decision S1): the separately reviewable File lane"
+    },
+    "invoice.discarded": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven"
+    },
+    "invoice.issued": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_generic",
+      "evidence": "Core CI 47691957247 (PR #579, 9ff6637): conforming producer-verified generic evidence, no unverified record"
+    },
+    "invoice.paid": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_generic",
+      "evidence": "Core CI 47691957247 (PR #579, 9ff6637): conforming producer-verified generic evidence, no unverified record"
+    },
+    "payment_request.cancelled": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven"
+    },
+    "payment_request.created": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_generic",
+      "evidence": "Core CI 47691957247 (PR #579, 9ff6637): conforming producer-verified generic evidence, no unverified record"
+    },
+    "price.created": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven"
+    },
+    "price.retired": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven"
+    },
+    "product.archived": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven"
+    },
+    "product.created": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven"
+    },
+    "reconciliation_case.evidence_followed_up": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven"
+    },
+    "reconciliation_case.opened": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_generic"
+    },
+    "reconciliation_case.resolved": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_generic"
+    },
+    "recovery_obligation.opened": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_named",
+      "suite": "do68-financial-audit-delivery.e2e-spec.ts"
+    },
+    "recovery_obligation.recovered": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_generic"
+    },
+    "recovery_obligation.written_off": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_named",
+      "suite": "do68-residual-audit-delivery.e2e-spec.ts"
+    },
+    "recovery_payment.recorded": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_generic"
+    },
+    "recovery_restriction.suspended": {
+      "producer": "billing-service",
+      "version": 2,
+      "scope": "company_required",
+      "status": "proven_named",
+      "suite": "do68-financial-audit-delivery.e2e-spec.ts"
+    },
+    "recovery_restriction.suspension_revoked": {
+      "producer": "billing-service",
+      "version": 2,
+      "scope": "company_required",
+      "status": "proven_named",
+      "suite": "do68-financial-audit-delivery.e2e-spec.ts"
+    },
+    "recovery_review.recorded": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_named",
+      "suite": "do68-financial-audit-delivery.e2e-spec.ts"
+    },
+    "recovery_surplus.recipient_confirmed": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven",
+      "lane": "file",
+      "reason": "needs the real File service (Owner decision S1): the separately reviewable File lane"
+    },
+    "recovery_surplus.recorded": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_named",
+      "suite": "do68-residual-audit-delivery.e2e-spec.ts"
+    },
+    "recovery_surplus.resolved": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_named",
+      "suite": "do68-residual-audit-delivery.e2e-spec.ts"
+    },
+    "refund_case.authorization_relayed": {
+      "producer": "billing-service",
+      "version": 2,
+      "scope": "company_required",
+      "status": "proven_generic"
+    },
+    "refund_case.cancelled": {
+      "producer": "billing-service",
+      "version": 2,
+      "scope": "company_required",
+      "status": "proven_generic"
+    },
+    "refund_case.completed": {
+      "producer": "billing-service",
+      "version": 2,
+      "scope": "company_required",
+      "status": "proven_generic"
+    },
+    "refund_case.opened": {
+      "producer": "billing-service",
+      "version": 2,
+      "scope": "company_required",
+      "status": "proven_generic"
+    },
+    "reliance_review.opened": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven",
+      "lane": "reliance",
+      "reason": "R3-F2 reliance shadow (Owner decision S3): the separately reviewable simulation-only reliance lane"
+    },
+    "stalled_work.auth_fault_escalated": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven",
+      "lane": "reliance",
+      "reason": "R3-F2 reliance shadow (Owner decision S3): the separately reviewable simulation-only reliance lane"
+    },
+    "stalled_work.auth_fault_exited": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven",
+      "lane": "reliance",
+      "reason": "R3-F2 reliance shadow (Owner decision S3): the separately reviewable simulation-only reliance lane"
+    },
+    "stalled_work.escalated": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven",
+      "lane": "reliance",
+      "reason": "R3-F2 reliance shadow (Owner decision S3): the separately reviewable simulation-only reliance lane"
+    },
+    "stalled_work.state_exited": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven",
+      "lane": "reliance",
+      "reason": "R3-F2 reliance shadow (Owner decision S3): the separately reviewable simulation-only reliance lane"
+    },
+    "subscription.activated": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven"
+    },
+    "subscription.renewed": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven"
+    },
+    "subscription_purchase.reversed": {
+      "producer": "billing-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_generic"
+    },
+    "payment.cancelled": {
+      "producer": "payment-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven"
+    },
+    "payment.created": {
+      "producer": "payment-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_generic",
+      "evidence": "Core CI 47691957247 (PR #579, 9ff6637): conforming producer-verified generic evidence, no unverified record"
+    },
+    "payment.expired": {
+      "producer": "payment-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven"
+    },
+    "payment.failed": {
+      "producer": "payment-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_generic",
+      "evidence": "Core CI 47691957247 (PR #579, 9ff6637): conforming producer-verified generic evidence, no unverified record"
+    },
+    "payment.succeeded": {
+      "producer": "payment-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_generic",
+      "evidence": "Core CI 47691957247 (PR #579, 9ff6637): conforming producer-verified generic evidence, no unverified record"
+    },
+    "payment_capture_mismatch.recorded": {
+      "producer": "payment-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_named",
+      "suite": "do68-residual-audit-delivery.e2e-spec.ts"
+    },
+    "payment_dispute.closed": {
+      "producer": "payment-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_generic"
+    },
+    "payment_dispute.conflict_recorded": {
+      "producer": "payment-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven"
+    },
+    "payment_dispute.decided": {
+      "producer": "payment-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven",
+      "lane": "file",
+      "reason": "needs the real File service (Owner decision S1): the separately reviewable File lane"
+    },
+    "payment_dispute.evidence_added": {
+      "producer": "payment-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven",
+      "lane": "file",
+      "reason": "needs the real File service (Owner decision S1): the separately reviewable File lane"
+    },
+    "payment_dispute.opened": {
+      "producer": "payment-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_generic"
+    },
+    "payment_late_success.recorded": {
+      "producer": "payment-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_named",
+      "suite": "do68-residual-audit-delivery.e2e-spec.ts"
+    },
+    "provider_fact.associated": {
+      "producer": "payment-service",
+      "version": 2,
+      "scope": "company_required",
+      "status": "gated_or_excluded",
+      "reason": "F-29 LOCKED (Owner decision S2, 2026-12-06): excluded while F-29 is locked"
+    },
+    "provider_fact_conflict.recorded": {
+      "producer": "payment-service",
+      "version": 1,
+      "scope": "none",
+      "status": "unproven"
+    },
+    "provider_observation.quarantined": {
+      "producer": "payment-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_named",
+      "suite": "do68-financial-audit-delivery.e2e-spec.ts"
+    },
+    "refund_allocation.excess_recorded": {
+      "producer": "payment-service",
+      "version": 2,
+      "scope": "company_required",
+      "status": "proven_named",
+      "suite": "do68-financial-audit-delivery.e2e-spec.ts"
+    },
+    "refund_attempt.authorized": {
+      "producer": "payment-service",
+      "version": 2,
+      "scope": "company_required",
+      "status": "proven_generic"
+    },
+    "refund_attempt.discrepancy_recorded": {
+      "producer": "payment-service",
+      "version": 2,
+      "scope": "company_required",
+      "status": "proven_named",
+      "suite": "do68-financial-audit-delivery.e2e-spec.ts"
+    },
+    "refund_attempt.failed": {
+      "producer": "payment-service",
+      "version": 2,
+      "scope": "company_required",
+      "status": "proven_generic"
+    },
+    "refund_attempt.succeeded": {
+      "producer": "payment-service",
+      "version": 2,
+      "scope": "company_required",
+      "status": "proven_generic"
+    },
+    "refund_authorization.completed": {
+      "producer": "payment-service",
+      "version": 2,
+      "scope": "company_required",
+      "status": "proven_generic"
+    },
+    "refund_fact.allocation_blocked": {
+      "producer": "payment-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_generic"
+    },
+    "refund_safety.escalated": {
+      "producer": "payment-service",
+      "version": 1,
+      "scope": "none",
+      "status": "proven_generic"
+    },
+    "refund_safety.state_exited": {
+      "producer": "payment-service",
+      "version": 2,
+      "scope": "company_optional",
+      "status": "unproven"
+    }
+  }
+}

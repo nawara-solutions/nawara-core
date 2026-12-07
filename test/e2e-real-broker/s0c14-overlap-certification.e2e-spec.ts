@@ -14,6 +14,7 @@ import { spawnService, waitFor, waitForHealth, type LiveService } from './suppor
 import { billingPolicy, startReferenceStub, TEST_PLATFORM } from './support/admission.js';
 import { createPaymentIdentity, type PaymentIdentity } from './support/payment-identity.js';
 import { createBillingIdentity, type BillingIdentity } from './support/billing-identity.js';
+import { recordDeliveryEvidence } from './support/delivery-evidence.js';
 
 const refStub = await startReferenceStub();
 let paymentIdentity: PaymentIdentity | undefined;
@@ -1132,6 +1133,8 @@ describeWithEnv(
       for (const m of deadMessages) ch.nack(m, false, true);
       await ch.close();
       expect(dead.filter((d) => !(d.redacted === true && d.reason === 'malformed_envelope' && d.bodyBytes === 2)), 'an audit dead letter other than the identity probe').toEqual([]);
+      // Core V2 DO-68 S4: every intent just proven stored once, as per-action CI evidence (basis generic)
+      await recordDeliveryEvidence(auditAdmin, 'generic', all.map((r) => ({ source: r.source, eventId: r.id, action: r.name.slice('audit.'.length) })));
       // eslint-disable-next-line no-console
       console.log(`DO68_AUDIT_DELIVERY ${JSON.stringify({ intents: all.length, bySource: { billing: all.filter((r) => r.source === 'billing-service').length, payment: all.filter((r) => r.source === 'payment-service').length }, actions, auditDeadLetters: dead.length, storedFromTheseSources: rows.length })}`);
     }, 300_000);
