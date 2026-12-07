@@ -33,7 +33,7 @@ import { recordDeliveryEvidence } from './support/delivery-evidence.js';
  * DEVELOPMENT AND SIMULATION ONLY; never production. No financial rule, production code, storage configuration or frozen contract changes.
  *
  * SEEDED BY SQL (test setup, not under test): as PR 1. LABELLED TEST-ONLY FIXTURES: provider notifications signed by the test through
- * Payment's real webhook pipeline (`signed`); the Owner-approved `backdateHold` (a hold's 14-day deadline moved into the past in THIS
+ * Payment's real webhook pipeline (`signed`); the Owner-approved `backdateHolds` (a hold's 14-day deadline moved into the past in THIS
  * suite's disposable Billing database, the same fixture as Billing's own refund-cases suite). No financial row is written by SQL.
  */
 const ROOT = fileURLToPath(new URL('../../', import.meta.url));
@@ -569,15 +569,17 @@ describeWithEnv(
       { holdId, beneficiaryUserId: payerId, productId, reason: 'account_takeover', evidence, receiptSecret: secret });
     /**
      * LABELLED TEST-ONLY FIXTURE (the Owner's S1 decision of 2026-12-07; the same fixture as apps/billing-service/test/refund-cases.e2e-spec.ts
-     * `backdateHold`): a hold's placement, and so its fixed 14-day deadline, moved into the past as the superuser of THIS suite's disposable
+     * `backdateHolds`): a hold's placement, and so its fixed 14-day deadline, moved into the past as the superuser of THIS suite's disposable
      * Billing database, its triggers bypassed for this one statement only. The 14-day rule, the sweep and every guard are untouched.
      */
-    async function backdateHold(holdId: string, days: number) {
+    async function backdateHolds(holdIds: string[], days: number) {
       const c = await pools.billing!.connect();
       try {
         await c.query('BEGIN');
         await c.query('SET LOCAL session_replication_role = replica');
-        await c.query(`UPDATE fraud_hold SET "placedAt" = "placedAt" - make_interval(days => $2), "expiresAt" = "expiresAt" - make_interval(days => $2) WHERE id = $1`, [holdId, days]);
+        // ONE transaction for every hold: a sweep sees all of them moved, or none (never the active hold alone)
+        const moved = await c.query(`UPDATE fraud_hold SET "placedAt" = "placedAt" - make_interval(days => $2), "expiresAt" = "expiresAt" - make_interval(days => $2) WHERE id = ANY($1::uuid[])`, [holdIds, days]);
+        if (moved.rowCount !== holdIds.length) throw new Error(`backdated ${moved.rowCount} of ${holdIds.length} holds`);
         await c.query('COMMIT');
       } catch (e) {
         await c.query('ROLLBACK').catch(() => undefined);
@@ -646,8 +648,8 @@ describeWithEnv(
       const g = await granted(await uploaded(), 'fraud_evidence', holdId, { companyId: COMPANY, subjectUserId: payerId });
       expect((await place(owners.a, holdId, [g], r.secret)).status).toBe(201);
       await deliveredOnce('billing', 'fraud_hold.placed', holdId, 2);
-      await backdateHold(holdId, 15);
-      await backdateHold(firstHold, 15); // released before its (moved) deadline: the sweep must not record it as expired
+      // the released one: released before its (moved) deadline, so the sweep must not record it as expired
+      await backdateHolds([holdId, firstHold], 15);
       await waitFor(async () => (await intentOf('billing', 'fraud_hold.expired', holdId)).length === 1, 150_000, `the sweep to record the expiry\n${tails()}`);
       const e = await deliveredOnce('billing', 'fraud_hold.expired', holdId, 2);
       expect(e).toMatchObject({ resourceType: 'fraud_hold', actorType: 'system', actorId: 'fraud_hold_sweep', organizationId: null });
