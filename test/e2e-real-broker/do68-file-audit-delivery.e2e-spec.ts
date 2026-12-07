@@ -713,6 +713,10 @@ describeWithEnv(
         organizationId: o.org, amount: BASE, currency: 'TND' });
       const resolve = (g: { grantId: string; fileId: string }) => call(URL_.billing, 'POST', owners.a.token, `/billing/admin/recovery-surpluses/${surplusId}/resolution`, { kind: 'external_execution_evidenced', ...g, receiptSecret: r.secret });
       expect((await resolve(await granted(await uploaded(), 'surplus_evidence', randomUUID()))).json?.code ?? '', 'a grant for another surplus').toBe('surplus_evidence_invalid');
+      // refused BEFORE consumption: the receipt is still issued, nothing recorded, nothing produced
+      expect(await one('auth', `SELECT status FROM authorization_receipt WHERE id = $1`, [r.receiptId]), 'the refusal consumed no receipt').toEqual({ status: 'issued' });
+      expect(await n('billing', `SELECT count(*) AS n FROM recovery_surplus_external WHERE "surplusId" = $1`, [surplusId]), 'no external record').toBe(0);
+      await nothingFor('billing', 'recovery_surplus.resolved', surplusId);
       const g = await granted(await uploaded(), 'surplus_evidence', surplusId);
       const res = await resolve(g);
       expect(res.status, `${JSON.stringify(res.json)}\n${tails()}`).toBe(201);
