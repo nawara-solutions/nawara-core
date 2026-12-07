@@ -689,6 +689,16 @@ describeWithEnv(
         // Payment reconnects under the withdrawn grant BEFORE the capture is reported: the publish then fails on a LIVE connection
         const gone = new Set(conns.map((c) => c.name));
         const live = async () => ((await mgmt('/connections')).json as Array<{ name: string; user: string }>).filter((c) => c.user === 'payment-service' && !gone.has(c.name)).map((c) => c.name);
+        // Payment holds no consumer: its publisher reconnects only when it next publishes. Make that publish happen HERE, deterministically,
+        // instead of waiting for unrelated outbox activity: once the broker has closed the old connections, a second payment is created and
+        // Payment's relay publishes its own payment.created, reconnecting under the withdrawn grant, where the broker refuses it
+        await waitFor(async () => ((await mgmt('/connections')).json as Array<{ name: string }>).every((c) => !gone.has(c.name)), 30_000, `the old connections closed\n${tails()}`);
+        const trigger = await directPurchase({ pending: true });
+        await waitFor(async () => {
+          const [r] = await q<{ attempts: number; publishedAt: Date | null }>('payment', `SELECT attempts, "publishedAt" FROM outbox WHERE name = 'payment.created' AND payload->>'paymentId' = $1`,
+            [trigger.paymentId]);
+          return !!r && r.attempts >= 1 && r.publishedAt === null;
+        }, 60_000, `Payment's own payment.created refused under the withdrawn grant\n${tails()}`);
         await waitFor(async () => (await live()).length > 0, 60_000, `Payment reconnected\n${tails()}`);
         const reconnected = await live();
         expect(await signed({ eventId: `do68res_${randomUUID()}`, type: 'payment.succeeded', reference: p.attemptId, providerTransactionId: txn, amount: BASE - 30, currency: 'TND' })).toBeLessThan(500);
