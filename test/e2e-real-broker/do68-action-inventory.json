@@ -343,39 +343,35 @@
       "scope": "none",
       "status": "unproven",
       "lane": "reliance",
-      "reason": "R3-F2 reliance shadow (Owner decision S3): the separately reviewable simulation-only reliance lane"
+      "reason": "R3-F2 reliance shadow (Owner decision S3): BLOCKED by a Billing defect found in S3: under strict broker enforcement EVT-11 (payment.reliance.invalidated) is always dead-lettered (the payment_event_origin_name check omits it); reported to the Owner, not fixed"
     },
     "stalled_work.auth_fault_escalated": {
       "producer": "billing-service",
       "version": 1,
       "scope": "none",
-      "status": "unproven",
-      "lane": "reliance",
-      "reason": "R3-F2 reliance shadow (Owner decision S3): the separately reviewable simulation-only reliance lane"
+      "status": "proven_named",
+      "suite": "do68-stalled-work-audit-delivery.e2e-spec.ts"
     },
     "stalled_work.auth_fault_exited": {
       "producer": "billing-service",
       "version": 1,
       "scope": "none",
-      "status": "unproven",
-      "lane": "reliance",
-      "reason": "R3-F2 reliance shadow (Owner decision S3): the separately reviewable simulation-only reliance lane"
+      "status": "proven_named",
+      "suite": "do68-stalled-work-audit-delivery.e2e-spec.ts"
     },
     "stalled_work.escalated": {
       "producer": "billing-service",
       "version": 1,
       "scope": "none",
-      "status": "unproven",
-      "lane": "reliance",
-      "reason": "R3-F2 reliance shadow (Owner decision S3): the separately reviewable simulation-only reliance lane"
+      "status": "proven_named",
+      "suite": "do68-stalled-work-audit-delivery.e2e-spec.ts"
     },
     "stalled_work.state_exited": {
       "producer": "billing-service",
       "version": 1,
       "scope": "none",
-      "status": "unproven",
-      "lane": "reliance",
-      "reason": "R3-F2 reliance shadow (Owner decision S3): the separately reviewable simulation-only reliance lane"
+      "status": "proven_named",
+      "suite": "do68-stalled-work-audit-delivery.e2e-spec.ts"
     },
     "subscription.activated": {
       "producer": "billing-service",
