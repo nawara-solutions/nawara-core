@@ -2,6 +2,9 @@
 
 - **Audience:** engineers building a product on Nawara Core (any product; the guide names none).
 - **Status:** Core V1, written in Stage 21.C.2 from the implemented contracts ([ADR-0052](../adr/0052-core-v1-capability-closure.md)).
+- **Updated 2026-12-16** for the [Core Product Integration Contract v1](./core-product-integration-contract-v1.md): browser sessions (§2),
+  `403` codes (§4), entitlement freshness (§9), licensed files (§13) and error retries (§22, §23). Where this guide and that contract differ,
+  the contract wins.
 - **Precedence:** every service publishes its exact contract as OpenAPI at `GET /<service>/docs` (for example `/payment/docs`,
   `/billing/docs`; protected by basic auth where the deployment configures a documentation password). This guide explains how the pieces fit and what a
   product may rely on. Where the two differ, the service's OpenAPI document and the cited ADR win; please report the difference.
@@ -41,8 +44,11 @@ Human client (Web, Desktop, iOS, Android)        Product backend (and backend au
 - **Result:** a short-lived access token (a bearer) and a refresh token.
 - **Rules for every client type:**
   - send the bearer only to Nawara services, over TLS;
-  - keep refresh tokens in the platform's secure storage (the browser's HTTP-only storage strategy, the OS keychain, the mobile secure
-    enclave), never in logs or URLs;
+  - **web:** a browser never holds a token. The product's own backend, on the same origin, keeps the tokens and gives the browser an
+    HTTP-only, `Secure`, `SameSite` session cookie (contract §4);
+  - **mobile and desktop:** keep the refresh token in the operating system's secure storage, never in logs or URLs;
+  - **use each refresh token once.** Auth rotates it on every use and revokes the whole session if an old one is presented again, so refresh
+    one at a time per session;
   - a client never asserts its own role, organization, scope, permission or step-up. Every service derives them from Auth's live answer.
 - **Who is a user:** `GET /auth/me` returns the identity and its memberships. Auth answers from live state, so a revoked session or
   membership takes effect on the next request.
@@ -73,9 +79,19 @@ Authentication says *which* service is calling. Each Core service then decides *
 | Status | Meaning | Retry? |
 |---|---|---|
 | `401` | the token is unknown, malformed or missing | no; fix the credential |
-| `403 operation_not_permitted` | authenticated, but not admitted for this operation | no; request admission |
-| `403 organization_not_permitted` | the Organization is unknown or outside the caller's Platforms (one answer, on purpose) | no |
-| `503 hierarchy_unavailable` | the Organization could not be verified; nothing was changed | yes, later (§21) |
+| `403`, operation | authenticated, but not admitted for this operation | no; request admission |
+| `403`, scope | the Organization or product is unknown or outside the caller's scope (one answer, on purpose) | no |
+| `503 hierarchy_unavailable` | the Organization could not be verified; nothing was changed | yes, later (§22) |
+
+The `403` codes differ by service and stay as they are:
+
+| Service | Operation | Scope |
+|---|---|---|
+| Billing | `operation_not_permitted` | `organization_not_permitted`, `platform_not_permitted` |
+| Payment | `operation_not_permitted` | `organization_not_permitted` |
+| File | `operation_not_allowed` | `organization_not_allowed` |
+| Release | `operation_not_allowed` | `product_not_allowed` |
+| Organization | `forbidden` | `forbidden` |
 
 ## 5. Organization and tenant semantics
 
@@ -126,10 +142,14 @@ Payment        = how and whether money was settled       (payment-service)
 
 - **Read:** `GET /billing/organizations/{organizationId}/entitlement` answers `{ valid, expiresAt }` (a service route: an admitted
   caller, within its Platforms).
-- **`503` means unknown, never "entitled".** Keep your last known answer until `expiresAt` if your product's policy allows it, or
-  fail closed; never grant access because Billing could not answer.
-- **Do not** call Auth, then Billing, then Payment on every request. Read entitlement where access is granted (a session start, a
-  periodic refresh), cache the answer until its `expiresAt`, and re-read on expiry.
+- **`503` means unknown, never "entitled".** Refuse; never grant access because Billing could not answer.
+- **Access needs three facts together:** an active membership (live from Auth, on every request), an Organization of the product's own
+  Platform, and a valid entitlement. Membership alone is not enough.
+- **Protected writes, downloads and operations that use a limit:** read entitlement **fresh on every operation**.
+- **Protected reads:** a positive answer may be reused for at most **60 seconds**, never past `expiresAt`. Never store a negative or failed
+  answer as an answer.
+- *Changed 2026-12-16:* earlier versions allowed an answer to be kept until `expiresAt` and advised against calling Auth and Billing on every
+  request. Do not do that: a suspension or revocation would not be seen for months.
 - **Payment is not entitlement.** A settled payment does not grant access; Billing's entitlement does.
 
 ## 10. Payment boundary
@@ -164,7 +184,8 @@ Payment        = how and whether money was settled       (payment-service)
 - **Upload and read:** `POST /file/files` (or an upload ticket, `POST /file/uploads/tickets`), `GET /file/files/{id}`, content at
   `GET /file/files/{id}/content`, attach, delete ([ADR-0048](../adr/0048-file-service-architecture.md)).
 - **Access tickets:** a product backend issues a short-lived ticket (`POST /file/files/{id}/tickets`) so a client downloads a file without
-  holding a service token (`GET /file/t/{token}`).
+  holding a service token (`GET /file/t/{token}`). **Not for licensed content:** redeeming a ticket
+  checks neither the user nor the license. There, the product's backend checks both and fetches the content itself (contract §6).
 - **Policy:** each caller is admitted for operations, media types, a size ceiling and whether it may name Organizations.
 - `Idempotency-Key` is required on uploads.
 
@@ -245,7 +266,7 @@ Domains differ in details (the retention of a key, which fields make a request "
 |---|---|---|
 | auth-service down | routes that need a user's live identity answer `503` (fail closed) | show "try again"; never trust a cached identity for authorization |
 | organization-service unavailable or not yet authoritative | Organization-verifying operations answer `503 hierarchy_unavailable`; nothing is written | retry later; do not work around it |
-| billing-service down | entitlement reads fail | treat as unknown (§9) |
+| billing-service down | entitlement reads fail | refuse protected writes, downloads and limit-using operations; reads may use a positive answer up to 60 seconds old (§9) |
 | notification-service down | the intent is not recorded | retry the send with the same `Idempotency-Key` |
 | release-service unreachable | a client cannot learn about updates | keep the last `required` answer; do not block users because of this outage (see the release guide) |
 | the event broker down | Core producers keep committing; events wait in each producer's outbox and are delivered later, at least once | nothing |

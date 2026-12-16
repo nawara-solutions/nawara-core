@@ -560,8 +560,8 @@ rescoping moves work; it weakens nothing:
 | M8 | A9 File Service production enablement: register P1 (provider, DG-2), P2, P4, P5, P6, P7, P8, P11 (17.10 record §10); image and digest-deploy workflows on the A0 / A14 model (none exists for File Service today); its broker identity for the audit relay (an A3M.8 item) | DG-2; P3 and P10 decisions | client files: private bucket, encryption at rest, least privilege, backup, retention |
 | M9 | A7 / A13: Audit kept running with its production backup (needs the Audit deployment that applies migration 0004); the A3M F2 finding (Audit first-writer residual) reviewed and dispositioned | M3 | accountability for security-relevant actions |
 | M10 | A12.10 minimal: the R3 readiness-alert carrier installed in production (required before the first Auth image containing the readiness check); backup-failure alerting; File Service alert routing (P6) | M3, M8 | detection of an unready authority state or a failed backup |
-| M11 | A16 Drive slice: the Drive ↔ Core API and authorization contract (endpoints, token claims, organization context, the platform-access check, the File Service policy entry, error codes) | none | the contract the tenant-isolation tests verify |
-| M12 | A17 Drive slice: cross-tenant isolation tests (organization A cannot read or act in organization B; a non-Drive Platform is refused; File access stays organization-scoped) | M11 | tenant isolation |
+| M11 | A16 Drive slice: the Drive ↔ Core API and authorization contract (endpoints, token claims, organization context, the platform-access check, the File Service policy entry, error codes). **Written 2026-12-16:** [Contract v1](architecture/core-product-integration-contract-v1.md); Drive has still to confirm it covers its first milestone | none | the contract the tenant-isolation tests verify |
+| M12 | A17 Drive slice: cross-tenant isolation tests (organization A cannot read or act in organization B; a non-Drive Platform is refused; File access stays organization-scoped). **Test contract written 2026-12-16, nothing run:** [M12](architecture/core-product-acceptance-tests-m12.md) | M11 | tenant isolation |
 | M13 | The pilot readiness gate (below), a focused subset of A19 | M1–M12 | single go / no-go for client data |
 
 **V2, nonblocking** (alongside the pilot work): A14's repository settings (secret scanning, push protection, full-SHA requirement);
@@ -595,8 +595,8 @@ client data enters any environment before the pilot readiness gate passes.
 |---|---|---|
 | DG-1 | Shared production (after the cutover) or a separate pilot deployment? A separate deployment would need its own complete fresh-path transition. | M6 onward |
 | DG-2 | File storage provider (O2; register P1), together with P3 (malware scanning of user uploads) and P10 (legal retention durations) | M8 |
-| DG-3 | Does the pilot need email or SMS? If yes: the Notification deployment, its provider credentials and the A3M F1 finding (forged events) become V2 work. | Notification's disposition |
-| DG-4 | Manual (contractual) billing for the pilot, or automated entitlement checks (Billing, ADR-0044)? | Billing's disposition |
+| DG-3 | Does the pilot need email or SMS? If yes: the Notification deployment, its provider credentials and the A3M F1 finding (forged events) become V2 work. **Still open;** which flows need delivery was verified 2026-12-16 ([Contract v1](architecture/core-product-integration-contract-v1.md) §10). | Notification's disposition |
+| DG-4 | Manual (contractual) billing for the pilot, or automated entitlement checks (Billing, ADR-0044)? **Approved for design 2026-12-16:** both, through Owner-authorized contractual or pilot grants in Billing that create no payment ([ADR-0071](adr/0071-organization-license-periods-and-owner-grants.md)); not implemented, and production use stays undecided. | Billing's disposition |
 | DG-5 | A narrow pre-F7 development exception for the `register-caller.sh` / `allowedPlatforms` correction (RED under A5.4-G1)? Without it, M5 starts after F7. | M5 timing |
 | DG-6 | Any simplification of G6-D (monitoring demonstrations), for example limiting it to the signals production has? Needs its own analysis; until decided, G6 plan §8 and §13 apply unchanged. | M1 scope |
 | DG-7 | Acceptance of the pilot readiness gate's criteria, and whether pilot onboarding requires A19 (Final Core Validation stays last either way) | client onboarding |
@@ -701,7 +701,8 @@ Existing human-facing administration in Core V1 (🟢; exact routes in each serv
 | organization-service | Company/Platform/Organization reads and admin writes (`/organization/admin/…`) | yes, not authoritative |
 | audit-service | owner read of one organization's audit records (`/audit/owner/…`) | yes |
 | release-service | owner withdrawal and minimum-version administration (`/release/admin/…`) | no |
-| billing-service, payment-service | service-token APIs only; **no human administration API** | no |
+| billing-service | Owner routes for Platform configuration, the personal catalog, fees, and financial cases (`/billing/admin/…`); **no license administration yet** | no |
+| payment-service | Owner routes for financial cases; see its `/docs` | no |
 
 ### Frontend structure (mock versus real)
 
@@ -747,12 +748,14 @@ What exists today:
   ([ADR-0038](adr/0038-entitlement-in-billing-service.md), shape in
   [ADR-0044](adr/0044-subscription-entitlement-final-model.md): one organization-scoped Subscription; there is no `License` or
   `UserSubscription` entity). Authentication never depends on entitlement ([ADR-0026](adr/0026-authentication-is-not-entitlement.md)).
-- **No operator API exists** to create or change a subscription or entitlement. Billing exposes service-token APIs only.
+- **No human API exists** to create or change an Organization's subscription or entitlement. Billing's existing Owner routes cover Platform
+  configuration, the personal catalog, fees and financial cases, not licenses.
 
-So the license-management backend contract is **PLANNED / TO BE DEFINED DURING CORE V2** (A10, with A6 for authority). Fields
+The license-management contract was **defined on 2026-12-16 and is not implemented**:
+[Contract v1](architecture/core-product-integration-contract-v1.md) §2 and §7.2 (Owner only; packages CP-2 to CP-7). Fields
 such as `maxUsers`, `storageQuota`, `features`, `validity`, `plan` or API access are **not** backend fields because a screen
-needs them. Whether "license" becomes its own term or stays Billing's Subscription/Entitlement is a V2 design decision against
-ADR-0044, not an Admin decision.
+needs them; features and limits are opaque keys in a versioned entitlement profile. "License" is only the product-facing word for Billing's
+subscription, grant and entitlement: there is no License entity ([ADR-0071](adr/0071-organization-license-periods-and-owner-grants.md), Proposed).
 
 ### Domain boundaries (not collapsed for the UI)
 
