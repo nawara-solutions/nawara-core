@@ -6,6 +6,9 @@ indexed here instead.
 
 | Document | Answers |
 |---|---|
+| [`core-product-integration-contract-v1.md`](./core-product-integration-contract-v1.md) | **What a product may rely on from Core:** licensing concepts, entry and access, browser sessions, freshness and failure rules, routes (existing, new, gated), product identity, and the CP-0 to CP-10 packages. Decisions of 2026-12-16; new routes are not implemented |
+| [`core-product-acceptance-tests-m12.md`](./core-product-acceptance-tests-m12.md) | M12: the mandatory product acceptance tests, and the difference between the development run and the pilot gate; nothing has been run yet |
+| [`core-product-architecture-freeze.md`](./core-product-architecture-freeze.md) | The product architecture freeze checklist, and the register of gates that block development or production only |
 | [`core-architecture.md`](./core-architecture.md) | Service inventory, ownership, dependencies, events, identity and organization-context flow, service authentication |
 | [`financial-architecture.md`](./financial-architecture.md) | Billing, payment and accounting boundaries, data model, authority, open business/legal decisions |
 | [`production-readiness.md`](./production-readiness.md) | CI/CD, deployment safety, database roles, backups, migrations |

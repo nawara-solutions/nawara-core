@@ -3,7 +3,7 @@
 - **Status:** Proposed. Records decisions already implemented and merged through Stage 12.1-12.7 (PR #71); per this
   repo's ADR workflow, this document itself moves to `Accepted` on merge like any other ADR — its `Proposed` status
   reflects review state of this record, not doubt about the underlying shipped code.
-- **Date:** 2026-09-22 (Revision 1: 2026-10-21)
+- **Date:** 2026-09-22 (Revision 1: 2026-10-21; Revision 2: 2026-12-16)
 - **Deciders:** Anwar (project owner)
 
 > **Revision 1 (Core V2 S0, 2026-10-21).** Part B below was added by the Core V2 S0 architecture freeze
@@ -12,6 +12,15 @@
 > [README](./README.md): merge is not approval). Part A is the record of what was built, kept as written except for the passages
 > marked *Revision 1*. Part B is **not implemented**. The status line above is kept unchanged as history; the repository's current
 > workflow (README, "Merge is not approval") governs.
+
+> **Revision 2 (2026-12-16, product architecture decisions).** Notes only; the decisions below are kept as written.
+> (1) Part B is no longer "not implemented": Core V2 stages S3 to S6 built it **for development and simulation**; their records state what is
+> covered. Billing is not in production.
+> (2) [ADR-0071](./0071-organization-license-periods-and-owner-grants.md) (Proposed, not implemented) would amend this ADR **when accepted**:
+> the single mutable period row becomes an append-only period list; B3's guard accepts a verified settlement **or** an Owner-authorized grant;
+> and B-023 is decided for a change of product or price **between** periods only. Proration and changes inside a period stay deferred.
+> (3) **Known defect:** B-025 and B3 as built make entitlement "not started" after an early renewal, until the old period ends. Purchased time
+> is not lost, but present access is. ADR-0071 corrects it (package CP-4). The status stays `Proposed` until the Owner changes it explicitly.
 
 > **Amends [ADR-0038](./0038-entitlement-in-billing-service.md)'s structure**, not its ownership principle. ADR-0038's
 > decision that entitlement lives in billing-service, not payment-service, and that authentication never depends on

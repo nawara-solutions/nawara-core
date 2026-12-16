@@ -2,7 +2,7 @@
 
 - **Status:** Proposed <!-- Proposed | Accepted | Rejected | Superseded by ADR-000X --> (draft; not approved. Nothing in
   this ADR takes effect, and nothing is implemented, until the architecture owner accepts it.)
-- **Date:** 2026-09-20
+- **Date:** 2026-09-20 (Revision 1: 2026-12-16)
 - **Deciders:** Anwar (project owner), approval pending
 
 > **Extends** [ADR-0028](./0028-organization-join-codes-membership-and-organization-admin.md) (organization key
@@ -12,6 +12,13 @@
 > boundary that "licensed Flow participation" is built on), and [ADR-0041](./0041-administrative-capabilities-are-domain-owned-client-neutral-apis.md)
 > (client neutrality, generalized from administration to entry). **Does not modify** ADR-0039, ADR-0040 or ADR-0042.
 > Analysis in the [product entry context study](../architecture/stage-10/stage-10-product-entry-context-study.md).
+
+> **Revision 1 (2026-12-16, product architecture decisions).** The Owner decided that **Nawara Drive**, called "Nawara Driver" below, uses
+> Auth's existing entry: join code, registration or sign-in, **then selection of an Organization** (decision 2). Access needs three live facts
+> together: an active membership, an Organization of the product's own Platform, and a valid entitlement. Membership alone is never enough.
+> Details: [Contract v1](../architecture/core-product-integration-contract-v1.md) §3. Decisions 4 to 6 and 10 (Flow) are not part of that
+> decision. The status stays `Proposed` until the Owner changes it explicitly, and no authority gate (F7) changes. The decision list below is
+> unchanged.
 
 ## Context
 

@@ -2,7 +2,7 @@
 
 - **Status:** Proposed. Records the Stage 13.5 disposition of fields that already exist; it changes no code, schema,
   API or event.
-- **Date:** 2026-09-22 (Revision 1: 2026-10-21)
+- **Date:** 2026-09-22 (Revision 1: 2026-10-21; Revision 2: 2026-12-16)
 - **Deciders:** Anwar (project owner)
 
 > **Governed by [ADR-0044](./0044-subscription-entitlement-final-model.md)**, which stays the authority for the
@@ -12,6 +12,10 @@
 > **Revision 1 (Core V2 S0, 2026-10-21).** Aligns the wording with ADR-0044 Revision 1 (Personal Subscription, routing by
 > `subscriptionTarget`) and changes no field, schema, API or event. The architecture owner approved the wording at S0
 > ([S0 record](../architecture/core-v2-s0-architecture-freeze.md)); the status stays `Proposed` until the owner changes it explicitly.
+
+> **Revision 2 (2026-12-16, product architecture decisions).** The decision is unchanged and also covers the licensing work of
+> [ADR-0071](./0071-organization-license-periods-and-owner-grants.md): `entitlementKind` is not an input to a grant, a period, an access
+> block, a feature or a limit. The status stays `Proposed` until the Owner changes it explicitly.
 
 ## Context
 
