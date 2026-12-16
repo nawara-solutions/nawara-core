@@ -14,7 +14,8 @@
       "suites": [
         "s-int-evidence-completeness.e2e-spec.ts",
         "s-int-late-capture-disputes.e2e-spec.ts",
-        "s-int-assisted-loss-recovery.e2e-spec.ts"
+        "s-int-assisted-loss-recovery.e2e-spec.ts",
+        "do68-stalled-work-audit-delivery.e2e-spec.ts"
       ]
     },
     {
