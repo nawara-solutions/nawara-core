@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,6 +9,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { kitMigrationsDir, runMigrations } from '@nawara/service-kit';
 import { createTestDatabase, type TestDatabase } from '@nawara/service-kit/testing';
 import { billingMigrationsDir } from '../src/app.module.js';
+import { CONSUMED_EVENTS } from '../src/events/event-catalog.js';
 import { describeWithEnv } from './support/env.js';
 
 const tables = async (url: string) => {
@@ -74,6 +76,7 @@ const BILLING_MIGRATIONS = [
   '0060_r3f2_m4a_reliance_evidence.sql', // Core V2 R3-F2 M4a: versioned reliance evidence of an effect's attestation (append-only)
   '0061_r3f2_m4b_p1_reliance_shadow.sql', // Core V2 R3-F2 M4b P1: shadow reliance records (new tables only; nothing financial reads them)
   '0062_r3f2_m4b_p2b_reliance_reviews.sql', // Core V2 R3-F2 M4b P2b: reliance invalidations and their non-financial reviews (new tables only; nothing financial reads them)
+  '0063_payment_event_origin_reliance_invalidated.sql', // Core V2 R3-F2 P2b corrective: EVT-11's verified origin can be recorded (constraint only, no table)
 ];
 /** The Stage 2/3 schema plus Stage 12.2's `subscription` (SDD 28 and 34.1; migrations 0010/0011/0015 add a column, 0012 an index, 0014 drops one and 0016 replaces one, not a table) and Core V2 S1b's provenance tables (0017), S1e-2's payment_event_origin (0018) and S3a's invoice_entitlement (0020) S3b's subscription_settlement (0021) and S3c's personal subscription ledger (0022) and S3d's billing_platform (0023) and S3f's fee tables (0025) and checkout_idempotency (0026) and S5a's assistance tables (0029) and S5b's settlement channel, cash-return obligation and late-settlement record (0030) and S5c's disputes, dispute responses and corrections (0031) and S6a's refund cases and their idempotency (0033) and S6b's authorization relays (0034) and S6c's case completions (0035) and S6d's commercial effects (0036). The exact-set assertions are the tripwire against a table for a DEFERRED concept. */
 const STAGE_2_TABLES = [
@@ -127,6 +130,25 @@ describeWithEnv('migration infrastructure (real PostgreSQL)', ['TEST_DATABASE_AD
           AND NOT EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid = c.oid AND NOT t.tgisinternal)
         ORDER BY 1`);
       expect(rows).toEqual([]);
+    } finally {
+      await c.end();
+    }
+  });
+
+  it('Core V2 R3-F2 P2b corrective (0063): the payment_event_origin name CHECK admits exactly the Payment events Billing binds, so every consumed event can record its verified origin', async () => {
+    const c = new pg.Client({ connectionString: db.url });
+    await c.connect();
+    try {
+      const { rows } = await c.query<{ def: string }>(`SELECT pg_get_constraintdef(oid) AS def FROM pg_constraint WHERE conname = 'payment_event_origin_name'`);
+      expect(rows).toHaveLength(1);
+      const admitted = [...rows[0]!.def.matchAll(/'([a-z_.]+)'::text/g)].map((m) => m[1]).sort();
+      expect(admitted).toEqual(CONSUMED_EVENTS.map((e) => e.name).sort());
+      expect(admitted).toContain('payment.reliance.invalidated');
+      const id = randomUUID();
+      // a recorded origin of EVT-11 is admitted; a name Billing does not bind is still refused
+      await c.query(`INSERT INTO payment_event_origin ("eventId", source, "eventName", "eventVersion", "occurredAt") VALUES ($1, 'payment-service', 'payment.reliance.invalidated', 1, '2026-12-07T00:00:00Z')`, [id]);
+      await expect(c.query(`INSERT INTO payment_event_origin ("eventId", source, "eventName", "eventVersion", "occurredAt") VALUES ($1, 'payment-service', 'payment.created', 1, '2026-12-07T00:00:00Z')`,
+        [randomUUID()])).rejects.toThrow(/payment_event_origin_name/);
     } finally {
       await c.end();
     }

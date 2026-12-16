@@ -1,5 +1,5 @@
 {
-  "$comment": "Core V2 A1: Core CI runs the real-broker suites in these groups, each group in its own job with its own PostgreSQL and RabbitMQ, its suites in sequence (vitest.config.ts: fileParallelism false). Every *.e2e-spec.ts of this package must appear in exactly one group: scripts/real-broker-groups.mjs refuses a missing, duplicate or unknown suite (npm run check:repo, the plan job, every group job and the verify job). Rebalanced to six groups (CI acceleration phase 1) on the measured suite durations of Core CI run 44809377071 (main b1baacc, seconds): the longest suite (do73) runs alone and bounds the critical path.",
+  "$comment": "Core V2 A1: Core CI runs the real-broker suites in these groups, each group in its own job with its own PostgreSQL and RabbitMQ, its suites in sequence (vitest.config.ts: fileParallelism false). Every *.e2e-spec.ts of this package must appear in exactly one group: scripts/real-broker-groups.mjs refuses a missing, duplicate or unknown suite (npm run check:repo, the plan job, every group job and the verify job). Rebalanced to six groups (CI acceleration phase 1) on the measured suite durations of Core CI run 44809377071 (main b1baacc, seconds): the longest suite (do73) runs alone and bounds the critical path. g7 (EVT-11) holds one suite that waits a real 15 minutes; its own group keeps it off the critical path (measured locally, not in CI).",
   "groups": [
     {
       "id": "g1",
@@ -71,6 +71,13 @@
         "s4e-organization-payer.e2e-spec.ts",
         "do49-billing-multi-instance.e2e-spec.ts",
         "do49-payment-multi-instance.e2e-spec.ts"
+      ]
+    },
+    {
+      "id": "g7",
+      "measuredSeconds": 1252.0,
+      "suites": [
+        "r3f2-evt11-reliance-invalidation.e2e-spec.ts"
       ]
     }
   ]
