@@ -149,25 +149,22 @@
       "producer": "billing-service",
       "version": 2,
       "scope": "company_required",
-      "status": "unproven",
-      "lane": "file",
-      "reason": "needs the real File service (Owner decision S1): the separately reviewable File lane"
+      "status": "proven_named",
+      "suite": "do68-file-audit-delivery.e2e-spec.ts"
     },
     "fraud_hold.placed": {
       "producer": "billing-service",
       "version": 2,
       "scope": "company_required",
-      "status": "unproven",
-      "lane": "file",
-      "reason": "needs the real File service (Owner decision S1): the separately reviewable File lane"
+      "status": "proven_named",
+      "suite": "do68-file-audit-delivery.e2e-spec.ts"
     },
     "fraud_hold.released": {
       "producer": "billing-service",
       "version": 2,
       "scope": "company_required",
-      "status": "unproven",
-      "lane": "file",
-      "reason": "needs the real File service (Owner decision S1): the separately reviewable File lane"
+      "status": "proven_named",
+      "suite": "do68-file-audit-delivery.e2e-spec.ts"
     },
     "invoice.discarded": {
       "producer": "billing-service",
@@ -295,9 +292,8 @@
       "producer": "billing-service",
       "version": 1,
       "scope": "none",
-      "status": "unproven",
-      "lane": "file",
-      "reason": "needs the real File service (Owner decision S1): the separately reviewable File lane"
+      "status": "proven_named",
+      "suite": "do68-file-audit-delivery.e2e-spec.ts"
     },
     "recovery_surplus.recorded": {
       "producer": "billing-service",
@@ -451,17 +447,15 @@
       "producer": "payment-service",
       "version": 1,
       "scope": "none",
-      "status": "unproven",
-      "lane": "file",
-      "reason": "needs the real File service (Owner decision S1): the separately reviewable File lane"
+      "status": "proven_named",
+      "suite": "do68-file-audit-delivery.e2e-spec.ts"
     },
     "payment_dispute.evidence_added": {
       "producer": "payment-service",
       "version": 1,
       "scope": "none",
-      "status": "unproven",
-      "lane": "file",
-      "reason": "needs the real File service (Owner decision S1): the separately reviewable File lane"
+      "status": "proven_named",
+      "suite": "do68-file-audit-delivery.e2e-spec.ts"
     },
     "payment_dispute.opened": {
       "producer": "payment-service",

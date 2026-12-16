@@ -30,7 +30,8 @@
       "measuredSeconds": 1299.7,
       "suites": [
         "do74-observation-certification.e2e-spec.ts",
-        "s0c15a-exposure-certification.e2e-spec.ts"
+        "s0c15a-exposure-certification.e2e-spec.ts",
+        "do68-file-audit-delivery.e2e-spec.ts"
       ]
     },
     {

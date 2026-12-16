@@ -322,8 +322,9 @@ jobs:
       # Stage 21 (CI-1): the audit contract is built right after the kit: every Core producer imports it (Stage 18.7).
       # Core V2 S-INT G8: organization-service too, whose real reference read Billing and Payment call (s-int-organization-reference).
       # Core V2 S0-C14 WP D: audit-service too, spawned live by the overlap certification (s0c14-overlap-certification).
-      - name: build service-kit, audit-contract, billing-service, payment-service, auth-service, notification-service, organization-service, audit-service
-        run: npm run build -w @nawara/service-kit -w @nawara/audit-contract -w billing-service -w payment-service -w auth-service -w notification-service -w organization-service -w audit-service
+      # Core V2 DO-68 S1: file-service too, spawned live (filesystem development adapter) by do68-file-audit-delivery.
+      - name: build service-kit, audit-contract, billing-service, payment-service, auth-service, notification-service, organization-service, audit-service, file-service
+        run: npm run build -w @nawara/service-kit -w @nawara/audit-contract -w billing-service -w payment-service -w auth-service -w notification-service -w organization-service -w audit-service -w file-service
       # The group's suites through the same `npm run test:e2e -w @nawara/e2e-real-broker` (vitest.config.ts: timeouts and sequence
       # unchanged), plus a JUnit report; the step fails unless that report holds exactly the group's suites, every test passed.
       - name: real-broker E2E (group ${{ matrix.group }}, its suites in sequence)
